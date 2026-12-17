@@ -4,6 +4,7 @@
 !.dockerignore
 !requirements.txt
 !ingestion.py
+!import_validation.py
 !video_resolution.py
 !prism-gui.py
 !scrape_to_firestore.py

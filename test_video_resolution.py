@@ -196,6 +196,7 @@ class PlayTests(unittest.TestCase):
         self.assertTrue(page.select_one("#four_k_only").has_attr("checked"))
         form = page.select_one("#rating-form")
         fields = {i["name"]: i["value"] for i in form.select("input[type=hidden]")}
+        fields.update(rating_music="3", rating_video="3")
         saved = self.client.post(form["action"], data=fields, follow_redirects=True)
         self.assertEqual(self.playlist(saved), {"uhd", "8k"})
         self.assertEqual(self.playlist(self.client.get(

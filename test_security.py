@@ -117,3 +117,64 @@ class RateTests(GuiTests):
         with self.gui.app.test_request_context(headers={"Authorization": "Basic dGVzdGVyOnRlc3Q="}):
             self.assertEqual(self.gui.resolve_request_user()["role"], "admin")
         self.assertFalse(self.gui.RATE_LIMIT_BUCKETS)
+
+
+class InputTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.client = self.gui.app.test_client()
+        self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={"id": "test", "role": "admin"}))
+        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        with self.client.session_transaction() as state:
+            state["_csrf_token"] = "token"
+
+    def post(self, url, **data):
+        return self.client.post(url, data=dict(data, csrf_token="token"))
+
+    def test_video_forms_and_duplicate_removal(self):
+        raw = "abcdefghijk,https://youtu.be/abcdefghijk\nhttps://www.youtube.com/shorts/12345678901"
+        self.assertEqual(self.gui.validate_import("video_ids", raw), ["abcdefghijk", "12345678901"])
+        self.assertEqual(self.gui.validate_import("playlist", "https://youtube.com/watch?v=x&list=PLabc"), "PLabc")
+        for value in ("bad", "https://not-youtu.be/abcdefghijk", "abcdefghijk,invalid",
+                      ",".join(f"{i:011}" for i in range(51))):
+            with self.assertRaises(self.gui.BadRequest):
+                self.gui.validate_import("video_ids", value)
+
+    def test_reject_before_starting_import(self):
+        with patch.object(self.gui, "ingestion_get_youtube_service") as service, \
+                patch.object(self.gui, "imports_restricted", return_value=False) as restricted:
+            self.assertEqual(self.post("/admin/import-playlist", playlist_id="PLabc", limit="-1").status_code, 400)
+            self.assertEqual(self.post("/admin/import-video", video_ids="bad").status_code, 400)
+            self.assertEqual(self.post("/admin/run-scraper", substack_url="https://localhost/archive").status_code, 400)
+            self.assertEqual(self.post("/request-import", request_type="video_ids", payload="bad").status_code, 400)
+            self.assertEqual(self.post("/request-import", payload="x"*140000).status_code, 413)
+            restricted.return_value = True
+            for name in ("import-playlist", "import-video", "run-scraper"):
+                self.assertEqual(self.post("/admin/" + name).status_code, 403)
+            service.assert_not_called()
+        self.db.batch.assert_not_called()
+
+    def test_publication_redirects_and_nonpublic_addresses_are_blocked(self):
+        from scrape_to_firestore import publication_get
+        client = Mock()
+        url = "https://goodmusic.substack.com/p/article"
+        with patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("127.0.0.1", 443))]) as dns:
+            for bad in (url, "https://example.test/p", "http://goodmusic.substack.com", "https://user@a.substack.com"):
+                with self.assertRaises(ValueError):
+                    publication_get(client, bad)
+            client.get.assert_not_called()
+            dns.return_value = [(0, 0, 0, "", ("8.8.8.8", 443))]
+            client.get.return_value.status_code = 302
+            with self.assertRaises(ValueError):
+                publication_get(client, url)
+            client.get.assert_called_once_with(url, timeout=20, allow_redirects=False)
+
+    def test_invalid_ratings_never_write(self):
+        with patch.object(self.gui, "get_cached_video", return_value={"genre": "Pop"}) as video:
+            for invalid in ("0", "6", "NaN", "1.5"):
+                self.assertEqual(self.post("/save_rating/id", rating_video="3", rating_music=invalid).status_code, 400)
+            self.assertEqual(self.post("/save_play_rating/id", rating_video="3", rating_music="4",
+                                       genre="x"*129).status_code, 400)
+            video.return_value = None
+            self.assertEqual(self.post("/save_rating/id").status_code, 404)
+        self.db.batch.assert_not_called()

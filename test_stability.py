@@ -120,7 +120,7 @@ class CatalogTests(GuiTests):
     def test_local_rating_and_import_avoid_reload(self):
         self.get_cache()
         with patch.object(self.gui, "update_catalog_document", return_value=9):
-            self.gui.save_video_rating("video", {"rating_key": "user"}, {"rating_music": "5"})
+            self.gui.save_video_rating("video", {"rating_key": "user"}, {"rating_music": "5", "rating_video": "3"})
         self.gui.apply_catalog_change("second", 10, new_video={"genre": "Jazz"})
         cache = self.get_cache()
         self.assertEqual(cache["version"], 10)

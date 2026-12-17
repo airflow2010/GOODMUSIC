@@ -377,3 +377,9 @@ You will get a dynamic URL which you can then use to access the app. You can map
 ### Reverse proxies and request limits
 
 Local Flask ignores forwarded headers by default. Cloud Run defaults to one trusted proxy. Set `TRUSTED_PROXY_HOPS` to the verified number of trusted forwarding hops for client IPs, or zero for direct connections. With a proxy, only the last forwarded scheme is used. The application ignores forwarded hosts. Set `TRUSTED_HOSTS` to the comma-separated public hostnames, including any Cloud Run and custom domains used for login. Login and import limits apply per worker and reset on restart. A 429 response includes the retry delay in seconds.
+
+### Import validation
+
+Use HTTPS archive URLs on a publication subdomain of `substack.com`. For custom publications, set `SUBSTACK_CUSTOM_HOSTS` to a comma-separated list of trusted exact hostnames for both archive and post pages. Use the final destination URL because redirects are rejected. The separate local `--url` browser scan is intended for operator-selected, trusted sites only.
+
+Web imports accept up to 50 distinct video IDs per submission and 2,000 characters of input. The limit 0 still means all entries for playlist and archive imports. On Cloud Run the three direct imports require a runtime `cookies.txt` file. Never include it in the image.

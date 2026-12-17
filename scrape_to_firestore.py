@@ -9,7 +9,10 @@ import sys
 import textwrap
 from typing import Callable, List, Optional, Tuple
 from datetime import datetime
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
+import ipaddress
+import socket
+from import_validation import parse_video_ids, publication_url, youtube_id
 
 import requests
 from bs4 import BeautifulSoup
@@ -239,10 +242,25 @@ def extract_from_html_text(html_text: str) -> Tuple[str, List[str]]:
     return title, video_ids
 
 # ====== Substack Fetching (Reused) ======
+def publication_get(session, url, **kwargs):
+    url = publication_url(url)
+    try:
+        addresses = socket.getaddrinfo(urlparse(url).hostname, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise requests.ConnectionError("Publication DNS failed.") from exc
+    if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+        raise ValueError("Publication must resolve to a public address.")
+    response = session.get(url, timeout=20, allow_redirects=False, **kwargs)
+    if 300 <= response.status_code < 400:
+        raise ValueError("Use the publication's final HTTPS address.")
+    response.raise_for_status()
+    return response
+
+
 def fetch_substack_posts_json(
     archive_url: str, limit_per_page: int = 20, max_pages: int = 1000, *, max_posts: int = 0
 ) -> list[dict]:
-    root = archive_url.split("/archive")[0]
+    root = publication_url(archive_url, archive=True).removesuffix("/archive")
     posts = []
     seen_urls = set()
     seen_cursors = set()
@@ -255,8 +273,7 @@ def fetch_substack_posts_json(
         for page in range(1, max_pages + 1):
             if page > 1:
                 time.sleep(0.2)
-            response = session.get(f"{root}/api/v1/archive", params=params, timeout=20)
-            response.raise_for_status()
+            response = publication_get(session, f"{root}/api/v1/archive", params=params)
             data = response.json()
 
             cursor = None
@@ -317,8 +334,7 @@ def fetch_substack_posts_json(
 
 def fetch_post_html(url: str) -> str:
     try:
-        r = requests.get(url, timeout=20, headers={"User-Agent": DEFAULT_USER_AGENT})
-        r.raise_for_status()
+        r = publication_get(requests, url, headers={"User-Agent": DEFAULT_USER_AGENT})
         return r.text
     except Exception as e:
         print(f"⚠️ Error loading {url}: {e}")
@@ -374,51 +390,6 @@ def process_post_to_firestore(
 
     print()
     return summary["added"], summary.get("aborted", False)
-
-def normalize_playlist_id(raw: str) -> str:
-    """Extract playlist ID from plain ID or URL."""
-    value = (raw or "").strip()
-    if not value:
-        return ""
-    if "://" in value:
-        try:
-            parsed = urlparse(value)
-            qs = parse_qs(parsed.query)
-            value = qs.get("list", [value])[-1]
-        except Exception:
-            pass
-    return value
-
-def normalize_video_id(raw: str) -> str:
-    """Extract video ID from plain ID or typical YouTube URL."""
-    value = (raw or "").strip()
-    if not value:
-        return ""
-    if "youtu" in value:
-        try:
-            parsed = urlparse(value)
-            if parsed.hostname and "youtu.be" in parsed.hostname:
-                candidate = parsed.path.lstrip("/")
-                if candidate:
-                    return candidate
-            qs = parse_qs(parsed.query)
-            candidate = qs.get("v", [value])[-1]
-            if candidate:
-                return candidate
-        except Exception:
-            pass
-    return value
-
-def parse_video_ids(raw: str) -> List[str]:
-    if not raw:
-        return []
-    raw_ids = raw.replace("\n", ",")
-    ids: List[str] = []
-    for vid in raw_ids.split(","):
-        norm = normalize_video_id(vid)
-        if norm and re.fullmatch(YOUTUBE_ID_RE, norm):
-            ids.append(norm)
-    return _dedupe_preserve_order(ids)
 
 def _normalize_text(text: str) -> str:
     clean = text.lower().replace("&", " and ")
@@ -871,7 +842,7 @@ def run_substack_import(args, db, model, youtube) -> None:
         total_new_entries += added
 
 def run_playlist_import(args, db, model, youtube) -> None:
-    playlist_id = normalize_playlist_id(args.playlist_id)
+    playlist_id = youtube_id(args.playlist_id, playlist=True)
     if not playlist_id:
         print("❌ Invalid playlist ID or URL.")
         return
@@ -1123,6 +1094,17 @@ def main():
         return
 
     args = parser.parse_args()
+    if min(args.limit_substack_posts, args.limit_new_db_entries, args.playlist_limit) < 0:
+        parser.error("Import limits must be nonnegative.")
+    try:
+        if args.substack:
+            args.substack = publication_url(args.substack, archive=True)
+        if args.video_ids:
+            parse_video_ids(args.video_ids)
+        if args.playlist_id:
+            youtube_id(args.playlist_id, playlist=True)
+    except ValueError:
+        parser.error("Invalid publication URL or YouTube ID.")
 
     mode = None
     if args.url:

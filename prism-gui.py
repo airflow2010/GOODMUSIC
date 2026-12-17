@@ -10,11 +10,11 @@ import time
 import threading
 from functools import wraps
 from datetime import datetime, timezone, timedelta
-from urllib.parse import parse_qs, urlparse
+from import_validation import parse_video_ids, publication_url, youtube_id
 from typing import Optional
 
 from flask import Flask, render_template, request, redirect, url_for, Response, stream_with_context, session, g
-from werkzeug.exceptions import ServiceUnavailable, TooManyRequests
+from werkzeug.exceptions import BadRequest, NotFound, ServiceUnavailable, TooManyRequests
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 from authlib.integrations.flask_client import OAuth
@@ -595,6 +595,7 @@ VIDEO_RATINGS = {
 # --- Flask App Initialization ---
 app = Flask(__name__)
 app.secret_key = FLASK_SECRET_KEY
+app.config["MAX_CONTENT_LENGTH"] = 128 * 1024
 proxy_hops = int(os.environ.get("TRUSTED_PROXY_HOPS", "1" if os.environ.get("K_SERVICE") else "0"))
 if proxy_hops > 0:
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops, x_proto=1, x_host=0)
@@ -835,17 +836,21 @@ def merge_user_rating(video_data: dict, user: dict) -> dict:
 
 def build_rating_update(video_data: dict, user: dict, form) -> dict:
     if not video_data:
-        raise ValueError("Video not found.")
+        raise NotFound("Video not found.")
     existing_rating = extract_user_rating(video_data, user)
 
     submitted_genre = (form.get("genre") or "").strip()
+    if len(submitted_genre) > 128:
+        raise BadRequest("Genre too long.")
+    if any(form.get(key) not in {"1", "2", "3", "4", "5"} for key in ("rating_music", "rating_video")):
+        raise BadRequest("Ratings must be between 1 and 5.")
     if not submitted_genre:
         submitted_genre = (video_data.get("genre") or "Unknown").strip() or "Unknown"
 
     rated_at = existing_rating.get("rated_at") or firestore.SERVER_TIMESTAMP
     rating_data = {
-        "rating_music": coerce_int(form.get("rating_music", 3), 3),
-        "rating_video": coerce_int(form.get("rating_video", 3), 3),
+        "rating_music": int(form["rating_music"]),
+        "rating_video": int(form["rating_video"]),
         "favorite": "favorite" in form,
         "rejected": "rejected" in form,
         "rated_at": rated_at,
@@ -918,40 +923,33 @@ def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
         return [], extract_index_error_info(e)
 
 
-def normalize_playlist_id(raw: str) -> str:
-    """Extract playlist ID from plain ID or URL."""
-    value = (raw or "").strip()
-    if not value:
-        return ""
-    if "://" in value:
-        try:
-            parsed = urlparse(value)
-            qs = parse_qs(parsed.query)
-            value = qs.get("list", [value])[-1]
-        except Exception:
-            pass
-    return value
+def imports_restricted():
+    return "K_SERVICE" in os.environ and not os.path.isfile("cookies.txt")
 
 
-def normalize_video_id(raw: str) -> str:
-    """Extract video ID from plain ID or typical YouTube URL."""
-    value = (raw or "").strip()
-    if not value:
-        return ""
-    if "youtu" in value:
-        try:
-            parsed = urlparse(value)
-            if parsed.hostname and "youtu.be" in parsed.hostname:
-                candidate = parsed.path.lstrip("/")
-                if candidate:
-                    return candidate
-            qs = parse_qs(parsed.query)
-            candidate = qs.get("v", [value])[-1]
-            if candidate:
-                return candidate
-        except Exception:
-            pass
-    return value
+def validate_import(kind, payload):
+    if not payload or len(payload) > MAX_IMPORT_PAYLOAD_LEN:
+        raise BadRequest("Missing or oversized import.")
+    try:
+        if kind == "substack":
+            return publication_url(payload, archive=True)
+        if kind == "playlist":
+            return youtube_id(payload, playlist=True)
+        if kind == "video_ids":
+            ids = parse_video_ids(payload)
+            if len(ids) <= MAX_IMPORT_VIDEO_IDS:
+                return ids
+    except ValueError:
+        pass
+    raise BadRequest("Invalid import. Check the URL, IDs and number of entries.")
+
+
+def import_limit(name, default="0"):
+    value = request.form.get(name, default).strip()
+    if not re.fullmatch(r"[0-9]{1,9}", value):
+        raise BadRequest("Limits must be nonnegative integers.")
+    return int(value)
+
 
 # --- Auth Routes ---
 @app.route('/login/google')
@@ -1207,9 +1205,7 @@ def admin_mode():
             })
 
         # Safeguard: Detect if running in cloud without cookies
-        is_cloud = os.environ.get("K_SERVICE") is not None
-        has_cookies = os.path.exists("cookies.txt")
-        import_restricted = is_cloud and not has_cookies
+        import_restricted = imports_restricted()
 
         # Determine Authentication Status
         auth_status = f"{user.get('id')} ({user.get('role')})"
@@ -1388,44 +1384,12 @@ def request_import():
     payload = (request.form.get("payload") or "").strip()
     notes = (request.form.get("notes") or "").strip()
 
-    if request_type not in {"substack", "playlist", "video_ids"} or not payload:
-        return redirect(url_for("admin_mode", request_message="Invalid import request."))
-
-    if len(payload) > MAX_IMPORT_PAYLOAD_LEN:
-        return redirect(url_for("admin_mode", request_message="Payload too large."))
-
     if len(notes) > MAX_IMPORT_NOTES_LEN:
-        return redirect(url_for("admin_mode", request_message="Notes too large."))
-
-    ip = get_client_ip()
+        raise BadRequest("Notes too long.")
+    normalized = validate_import(request_type, payload)
+    payload = ", ".join(normalized) if request_type == "video_ids" else normalized
     user_key = f"import_request:user:{user.get('id')}"
-    ip_key = f"import_request:ip:{ip}"
-    if request_type == "substack":
-        parsed = urlparse(payload)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return redirect(url_for("admin_mode", request_message="Invalid Substack URL."))
-        payload = payload
-    elif request_type == "playlist":
-        playlist_id = normalize_playlist_id(payload)
-        if not playlist_id or len(playlist_id) > 120:
-            return redirect(url_for("admin_mode", request_message="Invalid playlist ID or URL."))
-        payload = playlist_id
-    elif request_type == "video_ids":
-        raw_ids = payload.replace("\n", ",")
-        ids = []
-        for vid in raw_ids.split(","):
-            norm = normalize_video_id(vid)
-            if norm:
-                ids.append(norm)
-        if not ids:
-            return redirect(url_for("admin_mode", request_message="No valid video IDs found."))
-        if len(ids) > MAX_IMPORT_VIDEO_IDS:
-            return redirect(url_for("admin_mode", request_message="Too many video IDs in one request."))
-        for vid in ids:
-            if not re.fullmatch(r"[A-Za-z0-9_-]{5,20}", vid):
-                return redirect(url_for("admin_mode", request_message="Invalid video ID format."))
-        payload = ", ".join(ids)
-
+    ip_key = f"import_request:ip:{get_client_ip()}"
     reserve_attempt((user_key, ip_key), IMPORT_REQUEST_RATE_LIMIT, IMPORT_REQUEST_WINDOW_SECONDS)
 
     data = {
@@ -1601,7 +1565,7 @@ def save_rating(video_id):
     try:
         save_video_rating(video_id, current_user(), request.form)
 
-    except ServiceUnavailable:
+    except (BadRequest, NotFound, ServiceUnavailable):
         raise
     except Exception as e:
         return f"An error occurred: {e}", 500
@@ -1620,6 +1584,10 @@ def save_play_rating(video_id):
 
     try:
         save_video_rating(video_id, current_user(), request.form)
+    except (BadRequest, NotFound) as exc:
+        if wants_json:
+            return {"saved": False}, exc.code
+        raise
     except ServiceUnavailable:
         if wants_json:
             return {"saved": False}, 503
@@ -1678,6 +1646,12 @@ def export_playlist():
     """Exports filtered videos to a YouTube playlist."""
     user = current_user()
     filters = play_filters(request.form, True)
+    target_playlist_id = request.form.get("playlist_id")
+    new_playlist_name = request.form.get("new_playlist_name")
+    if target_playlist_id and not new_playlist_name:
+        target_playlist_id = validate_import("playlist", target_playlist_id)
+    if new_playlist_name and len(new_playlist_name) > 150:
+        raise BadRequest("Playlist name too long.")
 
     videos, index_error = get_filtered_videos_list(db, filters, user)
     if index_error:
@@ -1686,9 +1660,6 @@ def export_playlist():
     if not yt:
         return redirect(url_for('playing_mode', export_message="Error: YouTube API not connected.", **filters))
         
-    target_playlist_id = request.form.get('playlist_id')
-    new_playlist_name = request.form.get('new_playlist_name')
-    
     added_count = 0
     skipped_count = 0
     error_msg = None
@@ -1749,15 +1720,12 @@ def export_playlist():
 @requires_csrf
 def import_playlist():
     """Import videos from a YouTube playlist into Firestore."""
-    raw_playlist = (request.form.get("playlist_id") or "").strip()
-    playlist_id = normalize_playlist_id(raw_playlist)
-    limit = coerce_int(request.form.get("limit"), 0)
+    if imports_restricted():
+        return "Cloud imports require configured cookies.", 403
+    playlist_id = validate_import("playlist", request.form.get("playlist_id"))
+    limit = import_limit("limit")
 
     def generate():
-        if not playlist_id:
-            yield "❌ Missing playlist_id query parameter.\n"
-            return
-
         yt = ingestion_get_youtube_service()
         if not yt:
             yield "❌ YouTube API not connected. Run the scrape script locally once to generate token.pickle.\n"
@@ -1821,18 +1789,11 @@ def import_playlist():
 @requires_csrf
 def import_video():
     """Import one or more comma-separated YouTube video IDs into Firestore."""
-    raw_ids = (request.form.get("video_ids") or "").replace("\n", ",")
-    ids = []
-    for vid in raw_ids.split(","):
-        norm = normalize_video_id(vid)
-        if norm:
-            ids.append(norm)
+    if imports_restricted():
+        return "Cloud imports require configured cookies.", 403
+    ids = validate_import("video_ids", request.form.get("video_ids"))
 
     def generate():
-        if not ids:
-            yield "❌ Provide video_ids (comma-separated) in the query parameters.\n"
-            return
-
         yt = ingestion_get_youtube_service()
         if not yt:
             yield "❌ YouTube API not connected. Run the scrape script locally once to generate token.pickle.\n"
@@ -1883,10 +1844,12 @@ def run_scraper():
     """
     Executes the scrape_to_firestore.py script as a subprocess and streams the output.
     """
-    limit_posts = request.form.get('limit_posts', '0')
-    limit_entries = request.form.get('limit_entries', '10')
-    substack_url = request.form.get('substack_url', 'https://goodmusic.substack.com/archive')
-    
+    if imports_restricted():
+        return "Cloud imports require configured cookies.", 403
+    limit_posts = str(import_limit("limit_posts"))
+    limit_entries = str(import_limit("limit_entries", "10"))
+    substack_url = validate_import("substack", request.form.get("substack_url", "https://goodmusic.substack.com/archive"))
+
     def generate():
         # Construct the command. 
         # sys.executable ensures we use the same Python interpreter (virtualenv) as the web app.
