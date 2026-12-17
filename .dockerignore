@@ -18,5 +18,9 @@ templates/*
 !static/
 static/*
 !static/style.css
+!static/play.js
+!static/rate.js
+!static/admin.js
+!static/admin_database.js
 !static/script.js
 !static/prism_fullsize.png

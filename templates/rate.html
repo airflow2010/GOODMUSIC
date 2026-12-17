@@ -1,33 +1,9 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    <script src="{{ url_for('static', filename='script.js') }}"></script>
-    <title>prism | rate</title>
-</head>
-<body>
-
-<div class="container">
-    <div class="page-header">
-        <div class="logo-wrap logo-wrap--compact">
-            <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Logo">
-        </div>
-        <select class="nav-select">
-            <option value="{{ url_for('rating_mode') }}" selected>rate</option>
-            <option value="{{ url_for('playing_mode') }}">play</option>
-            <option value="{{ url_for('admin_mode') }}">admin</option>
-        </select>
-    </div>
-    {% if index_error %}
-        <div class="index-error">
-            <div><strong>{{ index_error.summary }}</strong></div>
-            {% if index_error.link %}
-                <div><a href="{{ index_error.link }}" target="_blank" rel="noopener noreferrer">Create/view index in console</a></div>
-            {% endif %}
-        </div>
-    {% endif %}
+{% extends "base.html" %}
+{% set navigation = true %}
+{% set show_timing = true %}
+{% block title %}rate{% endblock %}
+{% block content %}
+    {% include "_index_error.html" %}
     {% if video %}
         <h2>{{ video.artist }} - {{ video.track }}</h2>
 
@@ -38,46 +14,7 @@
 
         <form action="{{ url_for('save_rating', video_id=video.video_id) }}" method="post" class="form-grid">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <!-- Ratings -->
-            <div>
-                <label for="rating_music">rating_music:</label>
-                <select id="rating_music" name="rating_music" required class="{% if not video.date_rated %}unrated{% endif %}">
-                    {% for val, desc in music_ratings.items()|sort(reverse=True) %}
-                        <option value="{{ val }}" {% if val == video.rating_music %}selected{% endif %}>{{ desc }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div>
-                <label for="rating_video">rating_video:</label>
-                <select id="rating_video" name="rating_video" required class="{% if not video.date_rated %}unrated{% endif %}">
-                    {% for val, desc in video_ratings.items()|sort(reverse=True) %}
-                        <option value="{{ val }}" {% if val == video.rating_video %}selected{% endif %}>{{ desc }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-
-            <!-- Genre -->
-            <div>
-                <label for="genre">genre:</label>
-                <input type="text" id="genre" name="genre" value="{{ video.genre }}" list="genre_list" autocomplete="off">
-                <datalist id="genre_list">
-                    {% for g in genres %}
-                        <option value="{{ g }}">
-                    {% endfor %}
-                </datalist>
-            </div>
-
-            <!-- Booleans -->
-            <div class="rating-flags">
-                <div class="checkbox-group">
-                    <input type="checkbox" id="favorite" name="favorite" {% if video.favorite %}checked{% endif %}>
-                    <label for="favorite">⭐ favorite</label>
-                </div>
-                <div class="checkbox-group">
-                    <input type="checkbox" id="rejected" name="rejected" {% if video.rejected %}checked{% endif %}>
-                    <label for="rejected">❌ rejected</label>
-                </div>
-            </div>
+            {% include "_rating_fields.html" %}
 
             <!-- Buttons -->
             <div class="button-group">
@@ -87,70 +24,14 @@
             </div>
         </form>
 
-        <div class="info">
-            <p><strong>source:</strong> {% if video.source is web_url %}<a href="{{ video.source }}" target="_blank" rel="noopener noreferrer">{{ video.source }}</a>{% else %}{{ video.source }}{% endif %}</p>
-            <p><strong>video_id:</strong> {{ video.video_id }}</p>
-            <p><strong>YouTube quality:</strong> {% if video.youtube_max_resolution %}{{ video.youtube_max_resolution }}p{% else %}Unknown{% endif %}</p>
-            <p><strong>date_youtube:</strong> {{ video.date_youtube }}</p>
-            <p><strong>date_substack:</strong> {{ video.date_substack }}</p>
-            <p><strong>date_prism:</strong> {{ video.date_prism or video.created_at }}</p>
-            <p><strong>date_rated:</strong> {{ video.date_rated }}</p>
-            <p><strong>genre_ai:</strong> {{ video.genre_ai }}</p>
-            {% if video.genre_override %}
-            <p><strong>genre_override:</strong> {{ video.genre_override }}</p>
-            {% endif %}
-            <p><strong>genre_ai_fidelity:</strong> {{ video.genre_ai_fidelity }}</p>
-            <p><strong>genre_ai_remarks:</strong> {{ video.genre_ai_remarks }}</p>
-        </div>
+        {% include "_video_info.html" %}
 
     {% else %}
         <h1>No unrated videos found!</h1>
         <p>Run the scraping script to add more videos to the database.</p>
     {% endif %}
-    {% if request_duration_ms is not none %}
-    <div class="page-footer">
-        <span class="meta-text">Request time: {{ request_duration_ms|round(1) }} ms</span>
-    </div>
-    {% endif %}
-</div>
+{% endblock %}
 
-<script nonce="{{ g.csp_nonce }}">
-    // Load the IFrame Player API code asynchronously.
-    var tag = document.createElement('script');
-    tag.src = "https://www.youtube.com/iframe_api";
-    var firstScriptTag = document.getElementsByTagName('script')[0];
-    firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-
-    var player;
-    function onYouTubeIframeAPIReady() {
-        player = new YT.Player('player', {
-            height: '390',
-            width: '640',
-            videoId: {{ (video.video_id if video else "")|tojson }},
-            playerVars: {
-                'playsinline': 1
-            }
-        });
-    }
-
-    // Script for sliders
-    document.addEventListener('DOMContentLoaded', function() {
-        const genreInput = document.getElementById('genre');
-
-        // Show all genre options even when the field is prefilled.
-        if (genreInput) {
-            genreInput.addEventListener('focus', function() {
-                this.dataset.original = this.value;
-                this.value = '';
-            });
-            genreInput.addEventListener('blur', function() {
-                if (!this.value && this.dataset.original) {
-                    this.value = this.dataset.original;
-                }
-            });
-        }
-    });
-</script>
-
-</body>
-</html>
+{% block scripts %}
+<script nonce="{{ g.csp_nonce }}" src="{{ url_for('static', filename='rate.js') }}" data-video-id="{{ video.video_id if video else '' }}"></script>
+{% endblock %}

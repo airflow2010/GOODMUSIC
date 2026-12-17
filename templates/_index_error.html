@@ -1,0 +1,8 @@
+{% if index_error %}
+    <div class="index-error">
+        <div><strong>{{ index_error.summary }}</strong></div>
+        {% if index_error.link %}
+            <div><a href="{{ index_error.link }}" target="_blank" rel="noopener noreferrer">Create/view index in console</a></div>
+        {% endif %}
+    </div>
+{% endif %}

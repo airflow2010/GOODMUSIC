@@ -1,0 +1,13 @@
+<div class="page-header">
+    <div class="logo-wrap logo-wrap--compact">
+        <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Logo">
+    </div>
+    <select class="nav-select">
+        {% for endpoint, label in [('rating_mode', 'rate'), ('playing_mode', 'play'), ('admin_mode', 'admin')] %}
+            <option value="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+        {% if request.endpoint == 'admin_database' %}
+            <option value="{{ url_for('admin_database') }}" selected>database</option>
+        {% endif %}
+    </select>
+</div>

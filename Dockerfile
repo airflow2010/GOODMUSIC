@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY audio_download.py auth.py catalog_cache.py ratings.py import_validation.py ingestion.py video_resolution.py prism-gui.py scrape_to_firestore.py ./
 COPY templates/*.html ./templates/
-COPY static/style.css static/script.js static/prism_fullsize.png ./static/
+COPY static/style.css static/play.js static/rate.js static/admin.js static/admin_database.js static/script.js static/prism_fullsize.png ./static/
 
 # Run the web service on container startup. Here we use the gunicorn
 # webserver, with one worker process and 8 threads.

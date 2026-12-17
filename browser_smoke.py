@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+import ingestion
 from test_support import load_test_gui, video_cache
 
 
@@ -97,7 +98,9 @@ def run(browser, width):
 
     with ExitStack() as cleanup:
         cleanup.enter_context(patch.object(gui.random, "choice", side_effect=lambda values: values[0]))
-        cleanup.enter_context(patch.object(gui.time, "perf_counter", return_value=1.0))
+        cleanup.enter_context(patch.object(gui, "time", Mock(wraps=gui.time, perf_counter=Mock(return_value=1.0))))
+        cleanup.enter_context(patch.multiple(gui, ingestion_get_youtube_service=Mock(), init_ai_model=Mock()))
+        ingest = cleanup.enter_context(patch.object(ingestion, "ingest_single_video", return_value={"status": "exists"}))
         cleanup.enter_context(patch.multiple(gui.login, db=db, google_enabled=True, admin_user="test@example.com"))
         cleanup.enter_context(patch.multiple(gui, GOOGLE_CLIENT_ID="offline", google=google, db=db,
                                              update_catalog_document=Mock(return_value=1)))
@@ -113,6 +116,7 @@ def run(browser, width):
         capture("login")
         page.get_by_text("Continue with Google").click()
         expect(page.locator("#rating_music")).to_be_visible()
+        page.wait_for_function("() => window.player?.video === 'hd'")
         capture("rate")
         page.locator("#rating_music").select_option("5")
         page.locator("form button[type=submit]").click()
@@ -145,9 +149,21 @@ def run(browser, width):
         page.locator(".nav-select").select_option("/admin")
         page.wait_for_url("**/admin")
         capture("admin")
+        page.fill("#video_ids", "12345678901")
+        page.locator("#single-video-form button").click()
+        expect(page.locator("#single-video-output")).to_contain_text("1 existing")
+        ingest.assert_called_once()
         page.get_by_text("load complete database into table").click()
         expect(page.locator("tbody tr")).to_have_count(3)
         capture("database")
+        page.fill("#db-filter", "2160p")
+        expect(page.locator("tbody tr:visible")).to_have_count(1)
+        page.click(".db-filter-clear")
+        expect(page.locator("tbody tr:visible")).to_have_count(3)
+        column = page.get_by_text("YouTube quality", exact=True)
+        column.click()
+        column.click()
+        expect(page.locator("tbody tr").first).to_contain_text("4320p")
         page.go_back()
         page.get_by_text("Log out", exact=True).click()
         expect(page.get_by_text("Continue with Google")).to_be_visible()

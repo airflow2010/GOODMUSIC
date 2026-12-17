@@ -88,7 +88,6 @@ a:hover {
 }
 
 /* Surface helpers */
-.surface,
 .info,
 .stat-card,
 .filter-form,
@@ -208,10 +207,6 @@ textarea {
     align-items: center;
     gap: 10px;
     margin-bottom: 10px;
-}
-
-.checkbox-group--tight {
-    margin-bottom: 0;
 }
 
 .checkbox-group label {
@@ -805,10 +800,6 @@ input[type="range"]::-moz-range-thumb {
     gap: 6px;
 }
 
-.filter-row--split {
-    grid-template-columns: 1fr 1fr;
-}
-
 .filter-form .checkbox-group {
     margin-bottom: 0;
 }
@@ -887,19 +878,6 @@ input[type="range"]::-moz-range-thumb {
     --surface-radius: 0;
     border-left: 5px solid var(--color-alert);
     margin-bottom: 20px;
-}
-
-/* Rating rows */
-.rating-row {
-    display: flex;
-    align-items: center;
-    gap: 15px;
-    margin-top: 10px;
-}
-
-.rating-row-field {
-    flex-grow: 1;
-    min-width: 0;
 }
 
 .rating-flags {
@@ -1118,11 +1096,6 @@ input[type="range"]::-moz-range-thumb {
     .filter-row-bottom .filter-actions button {
         width: auto;
         min-width: 100px;
-    }
-
-    .filter-row--split {
-        grid-template-columns: 1fr;
-        gap: 12px;
     }
 
     /* Button groups - text on top, buttons in row below */

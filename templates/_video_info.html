@@ -1,0 +1,15 @@
+<div class="info">
+    <p><strong>source:</strong> {% if video.source is web_url %}<a href="{{ video.source }}" target="_blank" rel="noopener noreferrer">{{ video.source }}</a>{% else %}{{ video.source }}{% endif %}</p>
+    <p><strong>video_id:</strong> {{ video.video_id }}</p>
+    <p><strong>YouTube quality:</strong> {% if video.youtube_max_resolution %}{{ video.youtube_max_resolution }}p{% else %}Unknown{% endif %}</p>
+    <p><strong>date_youtube:</strong> {{ video.date_youtube }}</p>
+    <p><strong>date_substack:</strong> {{ video.date_substack }}</p>
+    <p><strong>date_prism:</strong> {{ video.date_prism or video.created_at }}</p>
+    <p><strong>date_rated:</strong> {{ video.date_rated }}</p>
+    <p><strong>genre_ai:</strong> {{ video.genre_ai }}</p>
+    {% if video.genre_override %}
+    <p><strong>genre_override:</strong> {{ video.genre_override }}</p>
+    {% endif %}
+    <p><strong>genre_ai_fidelity:</strong> {{ video.genre_ai_fidelity }}</p>
+    <p><strong>genre_ai_remarks:</strong> {{ video.genre_ai_remarks }}</p>
+</div>

@@ -1,26 +1,8 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    <script src="{{ url_for('static', filename='script.js') }}"></script>
-    <title>prism | admin</title>
-</head>
-<body>
-
-<div class="container">
-    <div class="page-header">
-        <div class="logo-wrap logo-wrap--compact">
-            <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Logo">
-        </div>
-        <select class="nav-select">
-            <option value="{{ url_for('rating_mode') }}">rate</option>
-            <option value="{{ url_for('playing_mode') }}">play</option>
-            <option value="{{ url_for('admin_mode') }}" selected>admin</option>
-        </select>
-    </div>
-    
+{% extends "base.html" %}
+{% set navigation = true %}
+{% set show_timing = true %}
+{% block title %}admin{% endblock %}
+{% block content %}
     {% if request_submitted %}
     <div class="stat-card stat-card--success">
         ✅ Request submitted. The admin will review it.
@@ -114,7 +96,7 @@
             <div class="admin-callout">
                 <strong class="admin-callout-title">Functionality Restricted</strong>
                 <p>
-                    Importing videos is currently disabled because this instance is running in the cloud and no <code>cookies.txt</code> file was found. 
+                    Importing videos is currently disabled because this instance is running in the cloud and no <code>cookies.txt</code> file was found.
                     YouTube blocks automated requests from cloud IP addresses.
                 </p>
                 <p>
@@ -123,7 +105,7 @@
             </div>
             {% else %}
             <h3>from Substack</h3>
-            <form id="scraper-form" class="admin-form">
+            <form id="scraper-form" method="post" action="{{ url_for('run_scraper') }}" data-output="scraper-output" class="admin-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="admin-form-row">
                     <label for="limit_posts" class="admin-form-label admin-form-label--wide">--limit-substack-posts (0 for all)</label>
@@ -145,7 +127,7 @@
             <pre id="scraper-output" class="admin-output admin-output--tall"></pre>
 
             <h3 class="section-subheading">from YouTube playlist</h3>
-            <form id="playlist-form" class="admin-form">
+            <form id="playlist-form" method="post" action="{{ url_for('import_playlist') }}" data-output="playlist-output" class="admin-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="admin-form-row">
                     <label for="playlist_id" class="admin-form-label admin-form-label--wide">Playlist ID (or full URL)</label>
@@ -162,7 +144,7 @@
             <pre id="playlist-output" class="admin-output admin-output--medium"></pre>
 
             <h3 class="section-subheading">from YouTube ID</h3>
-            <form id="single-video-form" class="admin-form">
+            <form id="single-video-form" method="post" action="{{ url_for('import_video') }}" data-output="single-video-output" class="admin-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="admin-form-row">
                     <label for="video_ids" class="admin-form-label admin-form-label--wide">Video IDs (comma or newline separated)</label>
@@ -301,86 +283,8 @@
             <a href="https://github.com/airflow2010/GOODMUSIC" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
         </div>
     </div>
-    {% if request_duration_ms is not none %}
-    <div class="page-footer">
-        <span class="meta-text">Request time: {{ request_duration_ms|round(1) }} ms</span>
-    </div>
-    {% endif %}
-</div>
+{% endblock %}
 
-<script nonce="{{ g.csp_nonce }}">
-    const csrfToken = {{ csrf_token|tojson }};
-
-    function streamToOutput(url, outputEl, formData) {
-        outputEl.style.display = 'block';
-        outputEl.textContent = 'Initializing...\n';
-
-        fetch(url, {
-            method: 'POST',
-            body: formData,
-            redirect: 'error',
-            headers: {
-                'X-CSRF-Token': csrfToken
-            }
-        })
-            .then(response => {
-                if (!response.ok) {
-                    outputEl.textContent = response.status === 400 ? 'Invalid import input.' :
-                        'Import failed (HTTP ' + response.status + ').';
-                    return;
-                }
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder();
-
-                function read() {
-                    return reader.read().then(({ done, value }) => {
-                        if (done) {
-                            outputEl.textContent += '\n--- End of Stream ---';
-                            return;
-                        }
-                        const text = decoder.decode(value, {stream: true});
-                        outputEl.textContent += text;
-                        outputEl.scrollTop = outputEl.scrollHeight;
-                        return read();
-                    });
-                }
-                return read();
-            })
-            .catch(() => {
-                outputEl.textContent += "\nConnection lost. Check the results before retrying.";
-            });
-    }
-
-    const scraperForm = document.getElementById('scraper-form');
-    if (scraperForm) {
-        scraperForm.addEventListener('submit', function(e) {
-            e.preventDefault();
-            const output = document.getElementById('scraper-output');
-            const formData = new FormData(this);
-            streamToOutput({{ url_for('run_scraper')|tojson }}, output, formData);
-        });
-    }
-
-    const playlistForm = document.getElementById('playlist-form');
-    if (playlistForm) {
-        playlistForm.addEventListener('submit', function(e) {
-            e.preventDefault();
-            const output = document.getElementById('playlist-output');
-            const formData = new FormData(this);
-            streamToOutput({{ url_for('import_playlist')|tojson }}, output, formData);
-        });
-    }
-
-    const singleVideoForm = document.getElementById('single-video-form');
-    if (singleVideoForm) {
-        singleVideoForm.addEventListener('submit', function(e) {
-            e.preventDefault();
-            const output = document.getElementById('single-video-output');
-            const formData = new FormData(this);
-            streamToOutput({{ url_for('import_video')|tojson }}, output, formData);
-        });
-    }
-</script>
-
-</body>
-</html>
+{% block scripts %}
+<script nonce="{{ g.csp_nonce }}" src="{{ url_for('static', filename='admin.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    {% if navigation %}
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+    {% endif %}
+    {% block head %}{% endblock %}
+    <title>prism | {% block title %}{% endblock %}</title>
+</head>
+<body{% if body_class %} class="{{ body_class }}"{% endif %}>
+<div class="{{ container_class|default('container') }}">
+    {% if navigation %}
+        {% include "_navigation.html" %}
+    {% endif %}
+    {% block content %}{% endblock %}
+    {% if show_timing and request_duration_ms is not none %}
+    <div class="page-footer">
+        <span class="meta-text">Request time: {{ request_duration_ms|round(1) }} ms</span>
+    </div>
+    {% endif %}
+</div>
+{% block scripts %}{% endblock %}
+</body>
+</html>

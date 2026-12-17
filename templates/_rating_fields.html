@@ -1,0 +1,44 @@
+<!-- Ratings -->
+<div>
+    <label for="rating_music">rating_music:</label>
+    <select id="rating_music" name="rating_music" required class="{% if not video.date_rated %}unrated{% endif %}">
+        {% for val, desc in music_ratings.items()|sort(reverse=True) %}
+            <option value="{{ val }}" {% if val == video.rating_music %}selected{% endif %}>{{ desc }}</option>
+        {% endfor %}
+    </select>
+</div>
+<div>
+    <label for="rating_video">rating_video:</label>
+    <select id="rating_video" name="rating_video" required class="{% if not video.date_rated %}unrated{% endif %}">
+        {% for val, desc in video_ratings.items()|sort(reverse=True) %}
+            <option value="{{ val }}" {% if val == video.rating_video %}selected{% endif %}>{{ desc }}</option>
+        {% endfor %}
+    </select>
+</div>
+
+<!-- Genre -->
+<div>
+    <label for="genre">genre:</label>
+    <input type="text" id="genre" name="genre" value="{{ video.genre }}" list="genre_list" autocomplete="off">
+    <datalist id="genre_list">
+        {% for g in genres %}
+            <option value="{{ g }}">
+        {% endfor %}
+    </datalist>
+</div>
+
+{% if play_mode %}<div class="rating-flags-with-button">{% endif %}
+<div class="rating-flags">
+    <div class="checkbox-group">
+        <input type="checkbox" id="favorite" name="favorite" {% if video.favorite %}checked{% endif %}>
+        <label for="favorite">⭐ favorite</label>
+    </div>
+    <div class="checkbox-group">
+        <input type="checkbox" id="rejected" name="rejected" {% if video.rejected %}checked{% endif %}>
+        <label for="rejected">❌ rejected</label>
+    </div>
+</div>
+{% if play_mode %}
+    <button type="submit" class="save-button">Save</button>
+</div>
+{% endif %}

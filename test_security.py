@@ -480,6 +480,15 @@ class RouteTests(GuiTests):
         self.assertTrue(self.gui.is_web_url("https://goodmusic.substack.com/"))
         self.assertFalse(self.gui.is_web_url("manual-import"))
 
+    def test_script_settings_are_escaped_as_data(self):
+        from bs4 import BeautifulSoup
+        self.identity.return_value = self.user
+        value = '"><script>alert(1)</script>'
+        with patch.object(self.gui, "GOOGLE_CLIENT_ID", value):
+            page = BeautifulSoup(self.client.get("/play?include_unrated=true").data, "html.parser")
+        self.assertEqual(page.select_one("script[data-client-id]")["data-client-id"], value)
+        self.assertFalse(page.select("script:not([src])"))
+
     def test_approved_genre_survives_reclassification_and_only_differences_are_marked(self):
         from bs4 import BeautifulSoup
         self.identity.return_value = self.admin

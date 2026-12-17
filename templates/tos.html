@@ -1,14 +1,6 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    <title>prism | terms</title>
-</head>
-<body>
-
-<div class="container">
+{% extends "base.html" %}
+{% block title %}terms{% endblock %}
+{% block content %}
     <div class="logo-wrap">
         <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="PRISM Logo">
     </div>
@@ -55,7 +47,4 @@
     <div class="policy-footer">
         <a href="{{ url_for('index') }}" class="button-link next-button">Back to App</a>
     </div>
-</div>
-
-</body>
-</html>
+{% endblock %}

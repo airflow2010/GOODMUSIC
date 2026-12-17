@@ -1,14 +1,7 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    <title>prism | login</title>
-</head>
-<body>
-
-<div class="container login-container">
+{% extends "base.html" %}
+{% set container_class = "container login-container" %}
+{% block title %}login{% endblock %}
+{% block content %}
     <div class="logo-wrap login-logo-wrap">
         <img class="logo login-logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Prism logo">
     </div>
@@ -60,7 +53,4 @@
         <span class="footer-divider">&middot;</span>
         <a href="https://github.com/airflow2010/GOODMUSIC" target="_blank" rel="noopener noreferrer">Code &amp; Docs</a>
     </div>
-</div>
-
-</body>
-</html>
+{% endblock %}
