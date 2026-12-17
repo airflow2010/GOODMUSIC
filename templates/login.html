@@ -41,9 +41,9 @@
         </div>
     </div>
 
-    {% if unauthorized_email %}
+    {% if login_failed %}
     <div class="index-error login-notice">
-        User <strong>{{ unauthorized_email }}</strong> is disabled.
+        Sign-in failed. Please verify your account or contact the administrator.
     </div>
     {% endif %}
 

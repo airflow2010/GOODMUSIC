@@ -420,6 +420,8 @@ def ensure_user_record(
     doc = doc_ref.get()
     data = doc.to_dict() if doc.exists else {}
     rating_key = data.get("rating_key") or rating_key_for_user_id(user_id)
+    if data.get("status", "active") != "active":
+        return data
     role_value = role if force_role else (data.get("role") or role)
     auth_value = auth_provider if force_auth_provider else (data.get("auth_provider") or auth_provider)
     update = {
@@ -440,17 +442,19 @@ def ensure_user_record(
 
 
 def build_user_context(user_id: str, auth_provider: str, user_doc: Optional[dict], default_role: str) -> Optional[dict]:
-    if user_doc and user_doc.get("status") == "disabled":
+    if not user_doc or user_doc.get("status", "active") != "active":
         return None
-    rating_key = (user_doc or {}).get("rating_key") or rating_key_for_user_id(user_id)
-    if user_doc is not None and not user_doc.get("rating_key") and db:
-        db.collection(USERS_COLLECTION).document(user_id).set({"rating_key": rating_key}, merge=True)
+    rating_key = user_doc.get("rating_key") or rating_key_for_user_id(user_id)
     role = (user_doc or {}).get("role") or default_role
     return {"id": user_id, "role": role, "auth_provider": auth_provider, "rating_key": rating_key}
 
 
 def resolve_basic_user(username: str, password: str) -> Optional[dict]:
-    if ADMIN_USER and ADMIN_PASSWORD and username == ADMIN_USER and password == ADMIN_PASSWORD:
+    if not username or not password or "/" in username or len(username) > 320:
+        return None
+    if username == ADMIN_USER:
+        if not secrets.compare_digest(password.encode(), ADMIN_PASSWORD.encode()):
+            return None
         user_doc = ensure_user_record(
             username,
             role="admin",
@@ -468,39 +472,31 @@ def resolve_basic_user(username: str, password: str) -> Optional[dict]:
     stored_hash = user_doc.get("password_hash")
     if not stored_hash or not check_password_hash(stored_hash, password):
         return None
-    return build_user_context(username, "basic", user_doc, default_role="user")
+    return build_user_context(username, "basic", dict(user_doc, role="user"), default_role="user")
 
 
 def resolve_google_user(email: str) -> Optional[dict]:
-    is_admin = ADMIN_USER and email == ADMIN_USER
-    if is_admin:
-        user_doc = ensure_user_record(
-            email,
-            role="admin",
-            auth_provider="google",
-            email=email,
-            force_role=True,
-            force_auth_provider=True,
-        )
-        return build_user_context(email, "google", user_doc, default_role="admin")
-
     user_doc = ensure_user_record(
-        email,
-        role="user",
-        auth_provider="google",
-        email=email,
-        force_role=True,
-        force_auth_provider=True,
+        email, role="admin" if email == ADMIN_USER else "user",
+        auth_provider="google", email=email, force_role=True, force_auth_provider=True,
     )
     return build_user_context(email, "google", user_doc, default_role="user")
 
 
 def resolve_request_user() -> Optional[dict]:
     g.auth_rate_limited = False
-    if GOOGLE_AUTH_ENABLED and session.get("user"):
-        user = resolve_google_user(session.get("user"))
-        if user:
-            return user
+    email = session.get("google_user")
+    if email:
+        # Only the OAuth callback may register users. Recheck access on every request.
+        doc = get_user_doc(email) if GOOGLE_AUTH_ENABLED else None
+        if doc and (email == ADMIN_USER or doc.get("auth_provider") in ("google", "any")):
+            user = build_user_context(email, "google", doc, default_role="user")
+            if user:
+                user["role"] = "admin" if email == ADMIN_USER else "user"
+                return user
+        session.clear()
+        session["google_attempted"] = True
+        return None
     auth = request.authorization
     if auth:
         ip = get_client_ip()
@@ -545,9 +541,8 @@ def touch_user_activity(user: dict) -> None:
         except ValueError:
             pass
     try:
-        db.collection(USERS_COLLECTION).document(user["id"]).set(
-            {"last_seen_at": firestore.SERVER_TIMESTAMP},
-            merge=True,
+        db.collection(USERS_COLLECTION).document(user["id"]).update(
+            {"last_seen_at": firestore.SERVER_TIMESTAMP}
         )
         session[session_key] = now.isoformat()
     except Exception as e:
@@ -951,47 +946,42 @@ def login_google():
         return Response("Too many login attempts. Please try again later.", 429)
     rate_limit_hit(ip_key)
     
-    # Check if we need to force account selection (if user is already logged in but unauthorized)
-    extra_params = {}
-    if session.get('user'):
-        extra_params = {'prompt': 'select_account'}
-
-    # Clear any existing session flags to ensure a fresh attempt
-    session.pop('google_attempted', None)
-    session.pop('prefer_legacy', None)
-    session.pop('user', None)
-    
-    # Mark that we have attempted Google Auth to prevent infinite redirect loops
-    # if the user fails auth and falls back to Basic Auth.
-    session['google_attempted'] = True
-    redirect_uri = url_for('auth_google_callback', _external=True)
-    return google.authorize_redirect(redirect_uri, **extra_params)
-
-@app.route('/google/callback')
-def auth_google_callback():
-    if not google:
-        return redirect(url_for('index'))
+    extra_params = {"prompt": "select_account"} if session.get("google_user") else {}
+    session.clear()
+    session["google_attempted"] = True
+    redirect_uri = url_for("auth_google_callback", _external=True)
     try:
-        token = google.authorize_access_token()
-        user_info = token.get('userinfo')
-        
-        # Store email regardless of authorization status
-        if user_info and user_info.get('email'):
-            session['user'] = user_info['email']
-            if resolve_google_user(user_info['email']):
-                session.pop('google_attempted', None)
-    except Exception as e:
-        print(f"Google Auth Error: {e}")
-    
-    # Redirect to index. If auth failed, requires_auth will trigger Basic Auth.
-    return redirect(url_for('index'))
+        return google.authorize_redirect(redirect_uri, **extra_params)
+    except Exception:
+        app.logger.warning("Google sign-in unavailable")
+        return "Sign-in temporarily unavailable.", 503
+
+
+@app.route("/google/callback")
+def auth_google_callback():
+    if not google or not session.get("google_attempted"):
+        return redirect(url_for("index"))
+    try:
+        # Authlib validates the OAuth state and the OpenID Connect ID token.
+        info = google.authorize_access_token().get("userinfo") or {}
+        email = info.get("email")
+        verified = info.get("email_verified")
+        if (isinstance(email, str) and "@" in email and "/" not in email and len(email) <= 320
+                and (verified is True or verified == "true") and resolve_google_user(email)):
+            session.clear()
+            session["google_user"] = email
+            return redirect(url_for("index"))
+    except Exception:
+        app.logger.warning("Google sign-in failed")
+    session.clear()
+    session["google_attempted"] = True
+    return render_template("login.html", google_enabled=True, login_failed=True), 403
+
 
 @app.route('/login/legacy')
 def login_legacy():
-    # Clear Google attempt flag to allow Basic Auth fallback on protected routes
-    session.pop('google_attempted', None)
+    session.clear()
     session['prefer_legacy'] = True
-    session.pop('user', None)
     auth = request.authorization
     if auth:
         ip = get_client_ip()
@@ -1008,7 +998,8 @@ def login_legacy():
         rate_limit_hit(user_key)
     return authenticate()
 
-@app.route('/logout')
+@app.post('/logout')
+@requires_csrf
 def logout():
     session.clear()
     return redirect(url_for('index'))
@@ -1029,12 +1020,7 @@ def index():
     if resolve_request_user():
         return redirect(url_for('rating_mode'))
 
-    unauthorized_email = None
-    if GOOGLE_AUTH_ENABLED and session.get('user'):
-        if not resolve_google_user(session.get('user')):
-            unauthorized_email = session.get('user')
-        
-    return render_template('login.html', google_enabled=GOOGLE_AUTH_ENABLED, unauthorized_email=unauthorized_email)
+    return render_template("login.html", google_enabled=GOOGLE_AUTH_ENABLED)
 
 
 @app.route("/rate", methods=['GET'])

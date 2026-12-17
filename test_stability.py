@@ -89,7 +89,7 @@ class AuthenticationTests(GuiTests):
         with self.gui.app.test_request_context():
             self.gui.touch_user_activity({"id": self.email})
             self.gui.touch_user_activity({"id": self.email})
-        self.user.set.assert_called_once_with({"last_seen_at": self.gui.firestore.SERVER_TIMESTAMP}, merge=True)
+        self.user.update.assert_called_once_with({"last_seen_at": self.gui.firestore.SERVER_TIMESTAMP})
 
 
 class CatalogTests(GuiTests):
