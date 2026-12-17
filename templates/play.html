@@ -15,7 +15,7 @@
         <div class="logo-wrap logo-wrap--compact">
             <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Logo">
         </div>
-        <select onchange="window.location.href=this.value" class="nav-select">
+        <select class="nav-select">
             <option value="{{ url_for('rating_mode') }}">rate</option>
             <option value="{{ url_for('playing_mode') }}" selected>play</option>
             <option value="{{ url_for('admin_mode') }}">admin</option>
@@ -69,7 +69,7 @@
             <div class="filter-row filter-row--single">
                 <label for="selected_video_id">resulting playlist ({{ videos_count }} videos)</label>
                 <div class="playlist-controls">
-                    <select id="selected_video_id" name="selected_video_id" onchange="this.form.submit()" class="playlist-controls-select">
+                    <select id="selected_video_id" name="selected_video_id" class="playlist-controls-select">
                         <option value="">-- Random / Shuffle --</option>
                         {% for v in playlist %}
                             <option value="{{ v.video_id }}" {% if video and video.video_id == v.video_id %}selected{% endif %}>
@@ -77,8 +77,8 @@
                             </option>
                         {% endfor %}
                     </select>
-                    <button type="submit" onclick="document.getElementById('selected_video_id').value='';" class="next-button button-compact">Play Next</button>
-                    <button type="button" onclick="toggleExport()" class="next-button button-accent button-compact">Export</button>
+                    <button type="submit" id="play-next" class="next-button button-compact">Play Next</button>
+                    <button type="button" id="toggle-export" class="next-button button-accent button-compact">Export</button>
                 </div>
             </div>
 
@@ -115,7 +115,7 @@
         <div class="index-error">
             <div><strong>{{ index_error.summary }}</strong></div>
             {% if index_error.link %}
-                <div><a href="{{ index_error.link }}" target="_blank" rel="noopener">Create/view index in console</a></div>
+                <div><a href="{{ index_error.link }}" target="_blank" rel="noopener noreferrer">Create/view index in console</a></div>
             {% endif %}
         </div>
     {% endif %}
@@ -194,7 +194,7 @@
         <div id="rating-status" role="status"></div>
 
         <div class="info">
-            <p><strong>source:</strong> <a href="{{ video.source }}" target="_blank">{{ video.source }}</a></p>
+            <p><strong>source:</strong> {% if video.source is web_url %}<a href="{{ video.source }}" target="_blank" rel="noopener noreferrer">{{ video.source }}</a>{% else %}{{ video.source }}{% endif %}</p>
             <p><strong>video_id:</strong> {{ video.video_id }}</p>
             <p><strong>YouTube quality:</strong> {% if video.youtube_max_resolution %}{{ video.youtube_max_resolution }}p{% else %}Unknown{% endif %}</p>
             <p><strong>date_youtube:</strong> {{ video.date_youtube }}</p>
@@ -220,7 +220,7 @@
     {% endif %}
 </div>
 
-<script>
+<script nonce="{{ g.csp_nonce }}">
     var tag = document.createElement('script');
     tag.src = "https://www.youtube.com/iframe_api";
     var firstScriptTag = document.getElementsByTagName('script')[0];
@@ -231,7 +231,7 @@
         player = new YT.Player('player', {
             height: '390',
             width: '640',
-            videoId: '{{ video.video_id if video else "" }}',
+            videoId: {{ (video.video_id if video else "")|tojson }},
             playerVars: {
                 'playsinline': 1,
                 'autoplay': 1
@@ -245,7 +245,7 @@
     function onPlayerError(event) {
         const playerErrorEl = document.getElementById('player-error');
         const code = event?.data;
-        const videoId = '{{ video.video_id if video else "" }}' || 'N/A';
+        const videoId = {{ (video.video_id if video else "")|tojson }} || 'N/A';
         let errorMessage = 'An unknown error occurred with the YouTube player.';
 
         switch (code) {
@@ -344,7 +344,7 @@
         }
     }
 
-    const YT_CLIENT_ID = '{{ google_client_id or "" }}';
+    const YT_CLIENT_ID = {{ (google_client_id or "")|tojson }};
     const YT_SCOPES = 'https://www.googleapis.com/auth/youtube';
     let ytTokenClient = null;
     let ytAccessToken = null;
@@ -651,6 +651,10 @@
     }
 
     document.addEventListener('DOMContentLoaded', function() {
+        const selection = document.getElementById('selected_video_id');
+        selection.addEventListener('change', () => selection.form.requestSubmit());
+        document.getElementById('play-next').addEventListener('click', () => { selection.value = ''; });
+        document.getElementById('toggle-export').addEventListener('click', toggleExport);
         const connectBtn = document.getElementById('yt-connect-btn');
         if (connectBtn) {
             connectBtn.addEventListener('click', function() {

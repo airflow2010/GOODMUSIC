@@ -14,7 +14,7 @@
         <div class="logo-wrap logo-wrap--compact">
             <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Logo">
         </div>
-        <select onchange="window.location.href=this.value" class="nav-select">
+        <select class="nav-select">
             <option value="{{ url_for('rating_mode') }}" selected>rate</option>
             <option value="{{ url_for('playing_mode') }}">play</option>
             <option value="{{ url_for('admin_mode') }}">admin</option>
@@ -24,7 +24,7 @@
         <div class="index-error">
             <div><strong>{{ index_error.summary }}</strong></div>
             {% if index_error.link %}
-                <div><a href="{{ index_error.link }}" target="_blank" rel="noopener">Create/view index in console</a></div>
+                <div><a href="{{ index_error.link }}" target="_blank" rel="noopener noreferrer">Create/view index in console</a></div>
             {% endif %}
         </div>
     {% endif %}
@@ -88,7 +88,7 @@
         </form>
 
         <div class="info">
-            <p><strong>source:</strong> <a href="{{ video.source }}" target="_blank">{{ video.source }}</a></p>
+            <p><strong>source:</strong> {% if video.source is web_url %}<a href="{{ video.source }}" target="_blank" rel="noopener noreferrer">{{ video.source }}</a>{% else %}{{ video.source }}{% endif %}</p>
             <p><strong>video_id:</strong> {{ video.video_id }}</p>
             <p><strong>YouTube quality:</strong> {% if video.youtube_max_resolution %}{{ video.youtube_max_resolution }}p{% else %}Unknown{% endif %}</p>
             <p><strong>date_youtube:</strong> {{ video.date_youtube }}</p>
@@ -114,7 +114,7 @@
     {% endif %}
 </div>
 
-<script>
+<script nonce="{{ g.csp_nonce }}">
     // Load the IFrame Player API code asynchronously.
     var tag = document.createElement('script');
     tag.src = "https://www.youtube.com/iframe_api";
@@ -126,7 +126,7 @@
         player = new YT.Player('player', {
             height: '390',
             width: '640',
-            videoId: '{{ video.video_id if video else "" }}',
+            videoId: {{ (video.video_id if video else "")|tojson }},
             playerVars: {
                 'playsinline': 1
             }

@@ -123,7 +123,7 @@ def warn_if_cookies_missing_or_invalid() -> None:
     try:
         import yt_dlp
     except Exception as e:
-        print(f"⚠️  Warning: Unable to import yt-dlp for cookie validation: {e}")
+        print(f"⚠️  Warning: Unable to import yt-dlp for cookie validation: {type(e).__name__}")
         print("   Certain videos (e.g. age-restricted) may not be digested without valid cookies.")
         confirm_proceed_without_valid_cookies()
         return
@@ -145,7 +145,7 @@ def warn_if_cookies_missing_or_invalid() -> None:
         print(f"✅ cookies.txt validated for age-restricted access (video {test_video_id}).")
     except Exception as e:
         print("⚠️  Warning: cookies.txt present but could not validate age-restricted access.")
-        print(f"   Details: {e}")
+        print(f"   Details: {type(e).__name__}")
         print("   Certain videos (e.g. age-restricted) may not be digested without valid cookies.")
         print("   You may need to refresh cookies or verify the account.")
         confirm_proceed_without_valid_cookies()
@@ -341,7 +341,7 @@ def fetch_post_html(url: str) -> str:
         r = publication_get(requests, url, headers={"User-Agent": DEFAULT_USER_AGENT})
         return r.text
     except Exception as e:
-        print(f"⚠️ Error loading {url}: {e}")
+        print(f"⚠️ Error loading publication page: {type(e).__name__}")
         return ""
 
 def extract_substack_date_from_html(html_text: str) -> datetime | None:
@@ -569,7 +569,7 @@ def _extract_mentions_with_gemini(
                 parsed = MusicMentionList(**data).mentions
         except Exception as e:
             if debug:
-                print(f"   ⚠️ Gemini parse error on chunk {idx}: {e}")
+                print(f"   ⚠️ Gemini parse error on chunk {idx}: {type(e).__name__}")
             continue
 
         for mention in parsed:
@@ -793,7 +793,7 @@ def run_substack_import(args, db, model, youtube) -> None:
     try:
         posts = fetch_substack_posts_json(substack_url, max_posts=args.limit_substack_posts)
     except (requests.RequestException, ValueError) as e:
-        print(f"❌ Error fetching Substack archive: {e}", file=sys.stderr)
+        print(f"❌ Error fetching Substack archive: {type(e).__name__}", file=sys.stderr)
         sys.exit(1)
 
     print(f"🔄 Processing {len(posts)} posts...")
@@ -838,7 +838,7 @@ def run_playlist_import(args, db, model, youtube) -> None:
     try:
         ids = fetch_playlist_video_ids(youtube, playlist_id)
     except Exception as e:
-        print(f"❌ Error fetching playlist: {e}")
+        print(f"❌ Error fetching playlist: {type(e).__name__}")
         return
 
     if not ids:
@@ -903,7 +903,7 @@ def run_url_scan(args, db, model, youtube) -> None:
         print("❌ Invalid URL. Provide a full http(s) URL.")
         return
 
-    print(f"🔎 Scanning URL: {url}")
+    print(f"🔎 Scanning site: {parsed.hostname}")
     try:
         html_text, final_url, page_title, scrolls = _fetch_rendered_html(
             url,
@@ -912,7 +912,7 @@ def run_url_scan(args, db, model, youtube) -> None:
             debug=args.url_debug,
         )
     except RuntimeError as e:
-        print(f"❌ {e}")
+        print(f"❌ {type(e).__name__}")
         return
 
     if not html_text:
@@ -920,7 +920,7 @@ def run_url_scan(args, db, model, youtube) -> None:
         return
 
     if final_url and final_url != url:
-        print(f"↪️  Final URL: {final_url}")
+        print(f"↪️  Final site: {urlparse(final_url).hostname}")
     if page_title:
         print(f"📄 Title: {page_title}")
     if args.url_debug:
@@ -970,7 +970,7 @@ def run_url_scan(args, db, model, youtube) -> None:
                 print("🛑 YouTube API quota exceeded. Stopping further search resolution.")
                 quota_exceeded = True
                 break
-            print(f"   ⚠️ YouTube search failed for '{query}': {e}")
+            print(f"   ⚠️ YouTube search failed for '{query}': {type(e).__name__}")
             continue
 
         best, best_for_debug, accepted = _pick_best_match(
@@ -1095,6 +1095,8 @@ def main():
 
     mode = None
     if args.url:
+        if "K_SERVICE" in os.environ:
+            parser.error("The interactive browser scan is local only.")
         mode = "url"
     elif args.playlist_id:
         mode = "playlist"

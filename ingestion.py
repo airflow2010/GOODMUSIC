@@ -38,7 +38,7 @@ load_dotenv()
 
 COLLECTION_NAME = "musicvideos"
 TOKEN_FILE = "token.json"
-TOKEN_LOCK = threading.Lock()
+TOKEN_LOCK = threading.RLock()
 _cloud_credentials = None
 CLIENT_SECRETS_FILE = "client_secret.json"
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube"]
@@ -251,12 +251,24 @@ def parse_datetime(value: str | None) -> datetime | None:
         return None
 
 
+class YouTubeCredentials(Credentials):
+    """Serialize automatic refreshes during long imports as well as initial login."""
+
+    def before_request(self, request, method, url, headers):
+        with TOKEN_LOCK:
+            super().before_request(request, method, url, headers)
+
+    def refresh(self, request):
+        with TOKEN_LOCK:
+            super().refresh(request)
+
+
 def parse_youtube_token(payload):
     data = json.loads(payload)
     required = ("refresh_token", "client_id", "client_secret")
     if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in required):
         raise ValueError("Incomplete YouTube credentials.")
-    return Credentials.from_authorized_user_info(data, scopes=YOUTUBE_SCOPES)
+    return YouTubeCredentials.from_authorized_user_info(data, scopes=YOUTUBE_SCOPES)
 
 
 def save_youtube_token(creds, token_file=TOKEN_FILE):
@@ -799,8 +811,8 @@ def _attempt_download(
 
         except Exception as e:
             error_text = str(e)
-            last_error_text = classify_download_error(error_text)
             error_kind = classify_download_error(error_text)
+            last_error_text = error_kind
             if error_kind == "video_unavailable":
                 print(f"     - ⚠️ Video unavailable: {type(e).__name__}")
                 return None, "video_unavailable"

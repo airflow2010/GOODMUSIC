@@ -200,7 +200,7 @@ User-specific ratings live inside the video document under `ratings.<rating_key>
 
 - `rating_music`, `rating_video`, `favorite`, `rejected`
 - `rated_at`, `updated_at`
-- `genre_override` (optional user-specific override)
+- `genre_override` records the genre approved at manual review, even if it matches the AI suggestion. The table highlights only differences from the current AI classification.
 
 The `users` collection stores per-user metadata:
 
@@ -209,7 +209,7 @@ The `users` collection stores per-user metadata:
 
 ##### Multi-user setup
 
-Any Google account can log in; users are auto-created on first login. The admin is defined by `ADMIN_USER` (and legacy basic auth uses the same username).
+Google login requires a verified email. New users are registered at sign-in. Existing Basic-only accounts require an explicit provider change to allow Google login. The admin is defined by `ADMIN_USER` (and legacy basic auth uses the same username).
 
 1. Migrate legacy ratings to the admin user (run once):
 
@@ -308,7 +308,7 @@ python scrape_to_firestore.py
 ```
 Notes:
 - Uses ADC (`gcloud auth application-default login`) and optional `--project` override (or `GOOGLE_CLOUD_PROJECT`).
-- Needs `client_secret.json` for YouTube metadata; falls back gracefully if missing.
+- Requires `token.json` for YouTube metadata. Use the local YouTube credential tool before importing.
 
 ### Backfill YouTube quality
 
@@ -373,3 +373,9 @@ Local Flask ignores forwarded headers by default. Cloud Run defaults to one trus
 Use HTTPS archive URLs on a publication subdomain of `substack.com`. For custom publications, set `SUBSTACK_CUSTOM_HOSTS` to a comma-separated list of trusted exact hostnames for both archive and post pages. Use the final destination URL because redirects are rejected. The separate local `--url` browser scan is intended for operator-selected, trusted sites only.
 
 Web imports accept up to 50 distinct video IDs per submission and 2,000 characters of input. The limit 0 still means all entries for playlist and archive imports. On Cloud Run the three direct imports require a runtime `cookies.txt` file. Never include it in the image.
+
+### Offline checks
+
+Run `python -B -m unittest discover -b` and `python -B browser_smoke.py` from the repository root. The browser test requires Playwright Chromium or locally installed Chrome with `BROWSER_CHANNEL=chrome`. It serves Flask responses locally and simulates Google, YouTube and database access. It enforces the candidate content security policy in the test browser. Verify real OAuth and YouTube integration before enforcing those additional directives in production.
+
+The new session format requires a fresh Google sign-in after upgrade. Logout clears the application session. Browsers may retain HTTP Basic credentials until the browser session ends.

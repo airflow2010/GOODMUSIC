@@ -12,7 +12,7 @@ import time
 import threading
 from functools import wraps
 from datetime import datetime, timezone, timedelta
-from import_validation import parse_video_ids, publication_url, youtube_id
+from urllib.parse import urlsplit
 from typing import Optional
 
 from flask import Flask, render_template, request, redirect, url_for, Response, stream_with_context, session, g
@@ -25,6 +25,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
 import re
+from import_validation import parse_video_ids, publication_url, youtube_id
 from ingestion import (
     fetch_playlist_video_ids, retry_read,
     get_youtube_service as ingestion_get_youtube_service,
@@ -452,8 +453,6 @@ def ensure_user_record(
     role: str,
     auth_provider: str,
     email: Optional[str] = None,
-    force_role: bool = False,
-    force_auth_provider: bool = False,
 ) -> Optional[dict]:
     if not db:
         return None
@@ -463,13 +462,15 @@ def ensure_user_record(
     rating_key = data.get("rating_key") or rating_key_for_user_id(user_id)
     if data.get("status", "active") != "active":
         return data
-    role_value = role if force_role else (data.get("role") or role)
-    auth_value = auth_provider if force_auth_provider else (data.get("auth_provider") or auth_provider)
+    provider = data.get("auth_provider")
+    if auth_provider == "google" and user_id != ADMIN_USER and provider not in (None, "google", "any"):
+        # A matching email alone does not link a Basic-only account.
+        return None
     update = {
         "rating_key": rating_key,
-        "role": role_value,
-        "status": data.get("status") or "active",
-        "auth_provider": auth_value,
+        "role": role,
+        "status": "active",
+        "auth_provider": provider or auth_provider,
     }
     if email:
         update["email"] = email
@@ -500,8 +501,6 @@ def resolve_basic_user(username: str, password: str) -> Optional[dict]:
             username,
             role="admin",
             auth_provider="basic",
-            force_role=True,
-            force_auth_provider=True,
         )
         return build_user_context(username, "basic", user_doc, default_role="admin")
 
@@ -519,7 +518,7 @@ def resolve_basic_user(username: str, password: str) -> Optional[dict]:
 def resolve_google_user(email: str) -> Optional[dict]:
     user_doc = ensure_user_record(
         email, role="admin" if email == ADMIN_USER else "user",
-        auth_provider="google", email=email, force_role=True, force_auth_provider=True,
+        auth_provider="google", email=email,
     )
     return build_user_context(email, "google", user_doc, default_role="user")
 
@@ -611,6 +610,7 @@ if os.environ.get("K_SERVICE") or os.environ.get("FORCE_HTTPS") == "1":
 @app.before_request
 def start_request_timer():
     g.request_start = time.perf_counter()
+    g.csp_nonce = secrets.token_urlsafe(24)
 
 # --- OAuth Initialization ---
 oauth = OAuth(app)
@@ -647,8 +647,35 @@ else:
     print("!" * 60)
     sys.exit(1)
 
+@app.template_test("web_url")
+def is_web_url(value):
+    if not isinstance(value, str) or not value.isprintable() or any(char.isspace() for char in value):
+        return False
+    try:
+        url = urlsplit(value)
+        return bool(url.scheme in ("https", "http") and url.hostname and url.username is None)
+    except ValueError:
+        return False
+
+
 @app.after_request
 def add_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "private, no-store"
+    if response.mimetype == "text/html" and g.get("csp_nonce"):
+        # Check third-party player and OAuth resources before enforcing these directives.
+        response.headers["Content-Security-Policy-Report-Only"] = (
+            f"default-src 'self'; script-src 'self' 'nonce-{g.csp_nonce}' https://www.youtube.com "
+            "https://accounts.google.com https://s.ytimg.com; "
+            "frame-src https://www.youtube.com https://accounts.google.com; "
+            "connect-src 'self' https://www.googleapis.com https://accounts.google.com; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; "
+            "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:"
+        )
     if request.is_secure:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -696,7 +723,7 @@ def requires_auth(f):
             return {"error": "Sign-in required."}, 401
         if GOOGLE_AUTH_ENABLED and not session.get('prefer_legacy'):
             if session.get('google_attempted'):
-                return Response(f"Access Denied: Your account is disabled.<br><a href='{url_for('login_google')}'>Try again</a><br>or <a href='{url_for('login_legacy')}'>Legacy Login</a>", 403)
+                return Response(f"Access denied. Please sign in again.<br><a href='{url_for('login_google')}'>Try again</a><br>or <a href='{url_for('login_legacy')}'>Legacy Login</a>", 403)
 
             return redirect(url_for('login_google'))
 
@@ -1525,13 +1552,12 @@ def purge_inactive_users():
     raw_days = (request.form.get("inactive_days") or "").strip()
     try:
         days = int(raw_days)
-    except ValueError:
-        days = 0
-
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    except (ValueError, OverflowError):
+        raise BadRequest("Invalid inactivity period.") from None
     if days <= 0:
-        return redirect(url_for("admin_mode", user_message="Inactive days must be >= 1."))
+        raise BadRequest("Inactive days must be at least one.")
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     deleted = 0
     removed = 0
 

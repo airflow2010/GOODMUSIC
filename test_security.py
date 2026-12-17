@@ -67,6 +67,17 @@ class LoginTests(GuiTests):
         self.user.set.assert_called_once()
         self.user.update.assert_not_called()
 
+    def test_stored_role_cannot_elevate_a_google_session_and_disabled_access_is_revoked(self):
+        data = {"auth_provider": "google", "status": "active", "role": "admin"}
+        self.user.get.return_value.to_dict.return_value = data
+        with self.gui.app.test_request_context():
+            self.gui.session["google_user"] = self.email
+            self.assertEqual(self.gui.resolve_request_user()["role"], "user")
+            data["status"] = "disabled"
+            self.assertIsNone(self.gui.resolve_request_user())
+            self.assertNotIn("google_user", self.gui.session)
+        self.user.set.assert_not_called()
+
     def test_logout_requires_post_and_csrf(self):
         with self.client.session_transaction() as state:
             state.update(google_user=self.email, _csrf_token="csrf")
@@ -75,6 +86,11 @@ class LoginTests(GuiTests):
         self.assertEqual(self.client.post("/logout", data={"csrf_token": "csrf"}).status_code, 302)
         with self.client.session_transaction() as state:
             self.assertFalse(state)
+
+    def test_google_sign_in_does_not_replace_a_basic_only_account(self):
+        self.user.get.return_value.to_dict.return_value = {"auth_provider": "basic", "status": "active"}
+        self.assertEqual(self.callback(True).status_code, 403)
+        self.user.set.assert_not_called()
 
     def test_admin_requires_configured_credentials(self):
         self.user.get.return_value.exists = False
@@ -278,6 +294,24 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(self.build.call_count, 8)
         self.assertFalse(self.path.exists())
 
+    def test_automatic_refresh_during_long_imports_is_serialized(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        def refresh(creds, request):
+            time.sleep(0.01)
+            creds.expiry = self.creds.expiry
+            creds.token = "renewed"
+
+        self.refresh.side_effect = refresh
+        creds = ingestion.parse_youtube_token(self.creds.to_json(strip=["expiry"]))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            calls = [pool.submit(creds.before_request, Mock(), "GET", "https://example.test", {})
+                     for _ in range(4)]
+            for call in calls:
+                call.result()
+        self.refresh.assert_called_once()
+
     def test_explicit_migration_keeps_original_and_refuses_overwrite(self):
         import pickle
         import youtube_credentials
@@ -368,3 +402,75 @@ class NetworkTests(GuiTests):
             self.assertIn("Stopped", response.location)
             self.assertNotIn("private", response.location)
             items.insert.return_value.execute.assert_called_once()
+
+
+class RouteTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.client = self.gui.app.test_client()
+        self.identity = self.enterContext(patch.object(self.gui, "resolve_request_user", return_value=None))
+        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.video = {"video_id": "test", "genre": "Pop", "youtube_max_resolution": 2160}
+        self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", return_value={
+            "videos": [self.video], "by_id": {"test": self.video}}))
+        self.enterContext(patch.object(self.gui, "GOOGLE_AUTH_ENABLED", False))
+        self.user = {"id": "listener", "role": "user", "rating_key": "test"}
+        self.admin = dict(self.user, role="admin")
+
+    def test_access_and_csrf_for_every_protected_route(self):
+        public = {"static", "index", "login_google", "auth_google_callback", "login_legacy", "privacy", "tos"}
+        admin = {"admin_database", "update_import_request", "delete_user", "purge_inactive_users",
+                 "api_youtube_info", "export_playlist", "import_playlist", "import_video", "run_scraper"}
+        for rule in self.gui.app.url_map.iter_rules():
+            if rule.endpoint in public:
+                continue
+            path = rule.rule.replace("<string:video_id>", "test").replace("<string:request_id>", "request")
+            for method in {"GET", "POST"} & rule.methods:
+                with self.subTest(path=path, method=method):
+                    self.identity.return_value = None
+                    if rule.endpoint != "logout":
+                        self.assertEqual(self.client.open(path, method=method).status_code, 401)
+                    if rule.endpoint in admin:
+                        self.identity.return_value = self.user
+                        self.assertEqual(self.client.open(path, method=method).status_code, 403)
+                    if method == "POST":
+                        self.identity.return_value = self.admin
+                        for form in ({}, {"csrf_token": "wrong"}, {"csrf_token": "ü"}):
+                            self.assertEqual(self.client.post(path, data=form).status_code, 403)
+        self.db.batch.assert_not_called()
+
+    def test_headers_and_untrusted_source(self):
+        from bs4 import BeautifulSoup
+        self.identity.return_value = self.user
+        self.video["source"] = "file:///local"
+        for path in ("/rate", "/play?include_unrated=true"):
+            response = self.client.get(path, base_url="https://prism.test")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+            self.assertIn("no-store", response.headers["Cache-Control"])
+            self.assertIn("Strict-Transport-Security", response.headers)
+            self.assertEqual(response.headers["Referrer-Policy"], "strict-origin-when-cross-origin")
+            page = BeautifulSoup(response.data, "html.parser")
+            self.assertFalse(page.select('a[href^="file:"]'))
+            nonce = page.select_one("script[nonce]")["nonce"]
+            self.assertIn("nonce-" + nonce, response.headers["Content-Security-Policy-Report-Only"])
+        self.assertTrue(self.gui.is_web_url("https://goodmusic.substack.com/"))
+        self.assertFalse(self.gui.is_web_url("manual-import"))
+
+    def test_approved_genre_survives_reclassification_and_only_differences_are_marked(self):
+        from bs4 import BeautifulSoup
+        self.identity.return_value = self.admin
+        form = {"genre": "Pop", "rating_music": "4", "rating_video": "3"}
+        with patch.object(self.gui, "update_catalog_document", return_value=3) as write, \
+                patch.object(self.gui, "apply_catalog_change"):
+            self.gui.save_video_rating("test", self.admin, form)
+        approved = write.call_args.args[2]["ratings.test"]
+        self.assertEqual(approved["genre_override"], "Pop")
+        self.video["ratings"] = {"test": approved}
+        for genre, highlighted in [("Pop", False), (" pop ", False), ("Rock", True), ("Pop", False)]:
+            self.video["genre"] = genre
+            page = BeautifulSoup(self.client.get("/admin/database").data, "html.parser")
+            cell = page.select_one('td[data-label="genre"]')
+            self.assertEqual(cell.text, "Pop")
+            self.assertEqual("db-genre-overridden" in cell.get("class", []), highlighted)

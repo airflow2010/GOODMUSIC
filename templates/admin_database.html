@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
     <title>prism | database</title>
 </head>
 <body class="full-page">
@@ -13,7 +14,7 @@
         <div class="logo-wrap logo-wrap--compact">
             <img class="logo" src="{{ url_for('static', filename='prism_fullsize.png') }}" alt="Logo">
         </div>
-        <select onchange="window.location.href=this.value" class="nav-select">
+        <select class="nav-select">
             <option value="{{ url_for('rating_mode') }}">rate</option>
             <option value="{{ url_for('playing_mode') }}">play</option>
             <option value="{{ url_for('admin_mode') }}">admin</option>
@@ -61,7 +62,7 @@
                 <tr data-filter="{{ row.filter_text }}">
                     <td data-label="video_id" data-sort="{{ row.video_id }}">
                         <a href="{{ url_for('rating_mode', video_id=row.video_id) }}">{{ row.video_id }}</a>
-                        <a href="https://www.youtube.com/watch?v={{ row.video_id }}" target="_blank" rel="noopener">(YT)</a>
+                        <a href="https://www.youtube.com/watch?v={{ row.video_id|urlencode }}" target="_blank" rel="noopener noreferrer">(YT)</a>
                     </td>
                     <td data-label="artist" data-sort="{{ row.artist }}" class="data-table-col-shrink">
                         <span class="data-table-text-clip" title="{{ row.artist }}">{{ row.artist }}</span>
@@ -90,7 +91,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ g.csp_nonce }}">
     document.addEventListener('DOMContentLoaded', function() {
         const table = document.getElementById('db-table');
         if (!table) {
