@@ -1,10 +1,10 @@
 import argparse
+import concurrent.futures
 import os
 import sys
-import time, concurrent.futures
+import time
 from typing import Optional
 
-# --- GOOGLE GENAI SDK ---
 from google import genai
 from google.genai import types
 
@@ -35,17 +35,21 @@ class MusicAnalysis(ProductionAnalysis):
     remarks: str = Field(description="Short reasoning (1-2 sentences) for the classification.")
 
 
-def predict_genre(client: genai.Client, model_name: str, video_id: Optional[str], video_title: str = None, video_description: str = None, audio_path: str = None) -> Optional[tuple[str, int, str, str, str]]:
+def predict_genre(
+    client: genai.Client, model_name: str, video_id: Optional[str],
+    video_title: Optional[str] = None, video_description: Optional[str] = None,
+    audio_path: Optional[str] = None,
+) -> tuple[str, int, str, str, str]:
     """Uses Gemini to predict genre using strict Structured Output enforcement."""
     
-    # 1. Construct the Prompt
     prompt_text = "Categorize the music genre of the song"
     if video_id:
         prompt_text += f" with YouTube Video ID '{video_id}'"
-    if video_title: prompt_text += f", Title '{video_title}'"
-    if video_description: prompt_text += f", Description '{video_description}'"
+    if video_title:
+        prompt_text += f", Title '{video_title}'"
+    if video_description:
+        prompt_text += f", Description '{video_description}'"
     
-    # Specific instructions
     instruction_text = (
         f'\n\nFor "genre", select ONE of {", ".join(ALLOWED_GENRES)}. Use "Unknown" if unsure.\n'
         'IMPORTANT: Do not hallucinate. If you don\'t know, return "Unknown".'
@@ -131,9 +135,7 @@ def run_prediction_task(task_args):
             "scenario": scenario_name,
             "error": str(e)
         }
-# ---------------------------------------------------------------------------
-#  MAIN LOOP
-# ---------------------------------------------------------------------------
+
 
 def _looks_like_youtube_id(value: str) -> bool:
     return len(value) == 11 and all(ch.isalnum() or ch in "_-" for ch in value)
@@ -143,9 +145,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Test AI models for music genre categorization.")
     parser.add_argument("video_id", nargs="?", help="YouTube Video ID")
     parser.add_argument("--project", default="goodmusic-470520", help="Google Cloud Project ID")
-    # --- ADDED: Arg for secret name ---
     parser.add_argument("--secret_name", default="GEMINI_API_KEY", help="Name of the secret in Secret Manager")
-    parser.add_argument("--location", default="global", help="Vertex AI Location") # Kept to avoid breaking existing args, though unused for AI Studio
+    parser.add_argument("--location", default="global", help="Legacy Vertex AI location (unused by AI Studio)")
     args, unknown_args = parser.parse_known_args()
 
     if not args.video_id and len(unknown_args) == 1 and _looks_like_youtube_id(unknown_args[0]):
@@ -166,7 +167,6 @@ def main():
     print(f"   Project: {args.project}")
     print(f"   Location: {args.location}")
 
-    # --- CHANGED: API Key Logic (Env -> Secret -> Fail) ---
     api_key = os.environ.get("GEMINI_API_KEY")
 
     if not api_key:

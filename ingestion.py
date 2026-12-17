@@ -1,32 +1,32 @@
-import os
-import threading
-import math
-from email.utils import parsedate_to_datetime
-from functools import partial
+"""Firestore, YouTube and Gemini clients and shared catalog import operations."""
 
-import httplib2
-from google_auth_httplib2 import AuthorizedHttp
-from googleapiclient.errors import HttpError
-import time
 import json
+import math
+import os
 import random
 import tempfile
-from pathlib import Path
+import threading
+import time
 from datetime import datetime, timezone
-from typing import Callable, Dict, Iterable, List, Optional
+from email.utils import parsedate_to_datetime
+from functools import partial
+from pathlib import Path
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence
 
 import google.auth
-from google.api_core.exceptions import AlreadyExists
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from google.cloud import firestore
-from google.cloud import secretmanager
-from googleapiclient.discovery import build
-from google import genai
-from google.genai import types
-from pydantic import BaseModel, Field
-from dotenv import load_dotenv
+import httplib2
 import requests
+from dotenv import load_dotenv
+from google import genai
+from google.api_core.exceptions import AlreadyExists
+from google.auth.transport.requests import Request
+from google.cloud import firestore, secretmanager
+from google.genai import types
+from google.oauth2.credentials import Credentials
+from google_auth_httplib2 import AuthorizedHttp
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from pydantic import BaseModel, Field
 
 from audio_download import DOWNLOAD_LAST_RESORT_FILESIZE_MB, download_audio_for_analysis
 from video_resolution import fetch_resolution
@@ -405,7 +405,8 @@ def predict_genre(
     video_title: str,
     video_description: str = "",
     video_fields: Optional[dict] = None,
-    *, model_name: str = AI_MODEL_NAME,
+    *,
+    model_name: str = AI_MODEL_NAME,
 ) -> tuple[Optional[tuple[str, int, str, str, str]], Optional[str]]:
     """Uses Gemini to predict genre, confidence, reasoning, artist, and track."""
     if not model:
@@ -467,7 +468,7 @@ def ingest_single_video(
     model_name: str = AI_MODEL_NAME,
     extra_fields: Optional[Dict] = None,
 ):
-    """Adds a single video to Firestore if missing; returns a status dict."""
+    """Create a missing video and return its status, including an error code on failure."""
     doc_ref = db.collection(COLLECTION_NAME).document(video_id)
     try:
         doc = doc_ref.get()
@@ -581,9 +582,10 @@ def new_import_summary() -> dict:
 
 
 def iter_video_imports(
-    db, youtube, video_ids, source, model, model_name, summary, *,
-    extra_fields=None, max_new_entries=0, progress_logger=None,
-):
+    db, youtube, video_ids: Sequence[str], source: str, model, model_name: str, summary: dict, *,
+    extra_fields: Optional[dict] = None, max_new_entries: int = 0,
+    progress_logger: Optional[Callable[[str], None]] = None,
+) -> Iterator[tuple[int, str, dict]]:
     """Count completed imports. The caller controls pacing, cancellation and cache updates."""
     for index, video_id in enumerate(video_ids, start=1):
         if max_new_entries and summary["added"] >= max_new_entries:
@@ -612,7 +614,7 @@ def ingest_video_batch(
     progress_logger: Optional[Callable[[str], None]] = None,
     audio_failure_continue_prompt: Optional[Callable[[str], bool]] = None,
 ):
-    """Batch-ingest a list of video IDs; returns summary counts."""
+    """Import video IDs and return summary counts."""
     summary = new_import_summary()
     consecutive_audio_failures = 0
 

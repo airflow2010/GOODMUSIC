@@ -44,6 +44,20 @@ class LoginTests(GuiTests):
             "userinfo": {"email": self.email, "email_verified": verified}}
         return self.client.get("/google/callback")
 
+    def test_oauth_config_prefers_local_web_client_and_only_falls_back_when_absent(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.gui, "get_gcp_secret") as secret:
+            path = Path(folder, "offline.json")
+            secret.return_value = json.dumps({"installed": {"client_id": "remote", "client_secret": "value"}})
+            with patch.object(self.gui, "CLIENT_SECRET_FILE", path):
+                path.write_text(json.dumps({"web": {"client_id": "local", "client_secret": "value"}}))
+                self.assertEqual(self.gui.google_client_credentials("test"), ("local", "value"))
+                path.write_text("invalid")
+                self.assertEqual(self.gui.google_client_credentials("test"), (None, None))
+                secret.assert_not_called()
+                path.unlink()
+                self.assertEqual(self.gui.google_client_credentials("test"), ("remote", "value"))
+                secret.assert_called_once_with("CLIENT_SECRET_JSON", "test")
+
     def test_denied_or_unverified_login_never_creates_session(self):
         for value in (None, False, "false", 1):
             self.assertEqual(self.callback(value).status_code, 403)

@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
 import argparse
 import html as htmllib
+import ipaddress
 import json
 import os
 import re
-import time
+import socket
 import sys
 import textwrap
-from typing import Callable, List, Optional, Tuple
+import time
 from datetime import datetime
+from typing import Callable, List, Optional, Tuple
 from urllib.parse import urlparse
-import ipaddress
-import socket
-from import_validation import parse_video_ids, publication_url, youtube_id
 
 import requests
 from bs4 import BeautifulSoup
-
-# Google Cloud imports
-import google.auth
-from google.cloud import firestore
-from googleapiclient.errors import HttpError
 from google.genai import types
+from googleapiclient.errors import HttpError
 from pydantic import BaseModel, Field
 
+from audio_download import probe_youtube_cookies
+from import_validation import parse_video_ids, publication_url, youtube_id
 from ingestion import (
     generate_content, retry_read, get_youtube_service,
     ingest_video_batch,
@@ -121,28 +118,7 @@ def warn_if_cookies_missing_or_invalid() -> None:
         return
 
     try:
-        import yt_dlp
-    except Exception as e:
-        print(f"⚠️  Warning: Unable to import yt-dlp for cookie validation: {type(e).__name__}")
-        print("   Certain videos (e.g. age-restricted) may not be digested without valid cookies.")
-        confirm_proceed_without_valid_cookies()
-        return
-
-    test_video_id = os.environ.get("YOUTUBE_COOKIE_TEST_VIDEO_ID", "BgK_Er7WZVg")
-    test_url = f"https://www.youtube.com/watch?v={test_video_id}"
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "cookiefile": cookies_path,
-        "socket_timeout": 10,
-        "js_runtimes": {"node": {}},
-        "remote_components": ["ejs:github"],
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.extract_info(test_url, download=False)
-        print(f"✅ cookies.txt validated for age-restricted access (video {test_video_id}).")
+        probe_youtube_cookies(cookies_path)
     except Exception as e:
         print("⚠️  Warning: cookies.txt present but could not validate age-restricted access.")
         print(f"   Details: {type(e).__name__}")

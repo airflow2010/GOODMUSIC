@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import time
 import sys
-import google.auth
-from google.cloud import firestore
+import time
+
 from google.genai import types
 from pydantic import BaseModel, Field
-from ingestion import generate_content, init_ai_model, init_firestore_db, AI_MODEL_NAME, update_catalog_document
 
-# ====== Configuration ======
-COLLECTION_NAME = "musicvideos"
+from ingestion import (
+    AI_MODEL_NAME, COLLECTION_NAME, generate_content, init_ai_model,
+    init_firestore_db, update_catalog_document,
+)
+
 
 class ArtistTrack(BaseModel):
     artist: str = Field(description="The name of the artist or band.")
     track: str = Field(description="The name of the song or track.")
+
 
 def predict_artist_track(client, video_id: str, video_title: str) -> tuple[str, str]:
     """Uses Gemini to predict artist and track using Structured Outputs."""
@@ -58,6 +60,7 @@ def predict_artist_track(client, video_id: str, video_title: str) -> tuple[str, 
     except Exception as e:
         print(f"      ⚠️ AI Error: {e}")
         return "", ""
+
 
 def main():
     parser = argparse.ArgumentParser(description="Backfill missing fields in Firestore.")
@@ -107,11 +110,11 @@ def main():
         
         # 1. Backfill ai_model
         if missing_ai_model:
-             updates["ai_model"] = AI_MODEL_NAME
+            updates["ai_model"] = AI_MODEL_NAME
         
         # 2. Backfill artist/track using AI
         if missing_artist or missing_track:
-            print("   🤖 Calling Vertex AI for artist/track...")
+            print("   🤖 Calling Gemini for artist/track...")
             artist, track = predict_artist_track(model, video_id, title)
             print(f"      AI Determined Artist: {artist}")
             print(f"      AI Determined Track: {track}")

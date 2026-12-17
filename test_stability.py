@@ -396,6 +396,14 @@ class AudioTests(unittest.TestCase):
         for directory in self.directories:
             self.assertFalse(directory.exists())
 
+    @patch("audio_download.yt_dlp.YoutubeDL")
+    def test_cookie_probe_reads_only_metadata(self, ydl):
+        audio_download.probe_youtube_cookies("offline.txt")
+        self.assertEqual(ydl.call_args.args[0]["cookiefile"], "offline.txt")
+        extract = ydl.return_value.__enter__.return_value.extract_info
+        extract.assert_called_once()
+        self.assertFalse(extract.call_args.kwargs["download"])
+
     def test_overlapping_downloads_of_same_video(self):
         with audio_download.download_audio_for_analysis("same") as (first, _):
             with audio_download.download_audio_for_analysis("same") as (second, _):

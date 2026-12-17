@@ -37,6 +37,24 @@ class QuietYtdlpLogger:
         pass
 
 
+def probe_youtube_cookies(cookies_path: str = "cookies.txt") -> None:
+    """Check one age-restricted video without downloading media."""
+    test_video_id = os.environ.get("YOUTUBE_COOKIE_TEST_VIDEO_ID", "BgK_Er7WZVg")
+    test_url = f"https://www.youtube.com/watch?v={test_video_id}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "cookiefile": cookies_path,
+        "socket_timeout": 10,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.extract_info(test_url, download=False)
+    print(f"✅ cookies.txt validated for age-restricted access (video {test_video_id}).")
+
+
 def is_hls_format(fmt: dict) -> bool:
     return fmt.get("protocol") in {"m3u8", "m3u8_native"}
 

@@ -1,11 +1,12 @@
-import os
 import json
+import os
+import random
+import re
 import secrets
-import sys
-import subprocess
 import select
 import signal
-import random
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit
@@ -19,10 +20,10 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
-import re
 
 import auth
 import catalog_cache
+from audio_download import probe_youtube_cookies
 from auth import (
     USERS_COLLECTION, authenticate, current_user, get_client_ip, get_csrf_token,
     requires_admin, requires_csrf, reserve_attempt,
@@ -34,7 +35,7 @@ from ratings import (
 )
 from import_validation import parse_video_ids, publication_url, youtube_id
 from ingestion import (
-    COLLECTION_NAME, fetch_playlist_video_ids, retry_read,
+    CLIENT_SECRETS_FILE, COLLECTION_NAME, fetch_playlist_video_ids, retry_read,
     get_youtube_service as ingestion_get_youtube_service,
     iter_video_imports, new_import_summary,
     init_ai_model,
@@ -55,25 +56,10 @@ MAX_IMPORT_PAYLOAD_LEN = 2000
 MAX_IMPORT_NOTES_LEN = 500
 MAX_IMPORT_VIDEO_IDS = 50
 
-# --- Google OAuth Configuration (will be set later by reading client_secret.json)---
-GOOGLE_CLIENT_ID = None
-GOOGLE_CLIENT_SECRET = None
-
-# Determine absolute path to client_secret.json to ensure it's found regardless of CWD
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "client_secret.json")
+CLIENT_SECRET_FILE = os.path.join(BASE_DIR, CLIENT_SECRETS_FILE)
 
-# --- Firestore Client Initialization ---
-# Initialize DB early to get Project ID for Secret Manager access
-db = init_firestore_db()
 
-if db:
-    print(f"✅ Configuration loaded for Project ID: {db.project}")
-else:
-    # We don't exit here yet; we'll catch critical DB failures at the end of startup
-    pass
-
-# --- Authentication Configuration ---
 def get_conf(key, project_id=None):
     val = os.environ.get(key)
     if not val and project_id:
@@ -81,35 +67,35 @@ def get_conf(key, project_id=None):
         val = get_gcp_secret(key, project_id)
     return val
 
-ADMIN_USER = get_conf("ADMIN_USER", db.project if db else None)
-ADMIN_PASSWORD = get_conf("ADMIN_PASSWORD", db.project if db else None)
-FLASK_SECRET_KEY = get_conf("FLASK_SECRET_KEY", db.project if db else None)
 
-# Load Google Credentials from client_secret.json or Secret Manager
-if os.path.exists(CLIENT_SECRET_FILE):
+def google_client_credentials(project_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Prefer the local OAuth client file, falling back to Secret Manager when absent."""
     try:
-        with open(CLIENT_SECRET_FILE, "r") as f:
-            client_data = json.load(f)
-            # Look for 'web' (preferred) or 'installed'
-            creds = client_data.get("web") or client_data.get("installed")
-            if creds:
-                GOOGLE_CLIENT_ID = creds.get("client_id")
-                GOOGLE_CLIENT_SECRET = creds.get("client_secret")
-    except Exception as e:
-        print(f"⚠️  Warning: Could not parse client_secret.json: {type(e).__name__}")
-elif db and db.project:
-    # Try fetching from Secret Manager if file is missing
-    print(f"ℹ️  client_secret.json not found. Attempting to fetch secret 'CLIENT_SECRET_JSON'...")
-    secret_content = get_gcp_secret("CLIENT_SECRET_JSON", db.project)
-    if secret_content:
-        try:
-            client_data = json.loads(secret_content)
-            creds = client_data.get("web") or client_data.get("installed")
-            if creds:
-                GOOGLE_CLIENT_ID = creds.get("client_id")
-                GOOGLE_CLIENT_SECRET = creds.get("client_secret")
-        except Exception as e:
-            print(f"⚠️  Warning: Could not parse secret 'CLIENT_SECRET_JSON': {type(e).__name__}")
+        if os.path.exists(CLIENT_SECRET_FILE):
+            with open(CLIENT_SECRET_FILE, encoding="utf-8") as source:
+                data = json.load(source)
+        elif project_id:
+            payload = get_gcp_secret("CLIENT_SECRET_JSON", project_id)
+            data = json.loads(payload) if payload else {}
+        else:
+            return None, None
+        client = data.get("web") or data.get("installed") or {}
+        return client.get("client_id"), client.get("client_secret")
+    except Exception as error:
+        print(f"⚠️  Warning: Could not load OAuth client: {type(error).__name__}")
+        return None, None
+
+
+db = init_firestore_db()
+project_id = db.project if db else None
+if db:
+    print(f"✅ Configuration loaded for Project ID: {project_id}")
+
+ADMIN_USER = get_conf("ADMIN_USER", project_id)
+ADMIN_PASSWORD = get_conf("ADMIN_PASSWORD", project_id)
+FLASK_SECRET_KEY = get_conf("FLASK_SECRET_KEY", project_id)
+GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET = google_client_credentials(project_id)
+
 
 def check_prerequisites():
     """Checks for prerequisites for successful deployment and refuses to start if not met."""
@@ -171,29 +157,11 @@ def check_prerequisites():
     # If cookies.txt is provided, verify it can access an age-gated video.
     if os.path.exists("cookies.txt"):
         try:
-            import yt_dlp
-        except Exception as e:
-            print(f"⚠️  Warning: Unable to import yt-dlp for cookie validation: {type(e).__name__}")
-        else:
-            test_video_id = os.environ.get("YOUTUBE_COOKIE_TEST_VIDEO_ID", "BgK_Er7WZVg")
-            test_url = f"https://www.youtube.com/watch?v={test_video_id}"
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "cookiefile": "cookies.txt",
-                "socket_timeout": 10,
-                "js_runtimes": {"node": {}},
-                "remote_components": ["ejs:github"],
-            }
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.extract_info(test_url, download=False)
-                print(f"✅ cookies.txt validated for age-restricted access (video {test_video_id}).")
-            except Exception as e:
-                print("⚠️  Warning: cookies.txt present but could not validate age-restricted access.")
-                print(f"   Details: {type(e).__name__}")
-                print("   You may need to refresh cookies or verify the account.")
+            probe_youtube_cookies()
+        except Exception as error:
+            print("⚠️  Warning: cookies.txt present but could not validate age-restricted access.")
+            print(f"   Details: {type(error).__name__}")
+            print("   You may need to refresh cookies or verify the account.")
 
     if ADMIN_USER and (not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET):
         print("\n⚠️  WARNING: ADMIN_USER is set, but client_secret.json is missing or invalid.")
@@ -206,10 +174,13 @@ def check_prerequisites():
         print("ℹ️  Google Authentication disabled (ADMIN_USER not set).")
 
     # Check for required templates
-    required_templates = ['rate.html', 'play.html', 'admin.html']
+    required_templates = [
+        "base.html", "_navigation.html", "_rating_fields.html", "_video_info.html", "_index_error.html",
+        "rate.html", "play.html", "admin.html", "admin_database.html", "login.html", "tos.html", "privacy.html",
+    ]
     missing_templates = []
     for t in required_templates:
-        if not os.path.exists(os.path.join('templates', t)):
+        if not os.path.exists(os.path.join(BASE_DIR, 'templates', t)):
             missing_templates.append(t)
 
     if missing_templates:
@@ -231,7 +202,7 @@ def check_firestore_access(db_client):
         if not docs:
             print(f"⚠️  WARNING: The Firestore collection '{COLLECTION_NAME}' appears to be empty.")
             print("   The application will start, but you may not see any videos.")
-            print("   Run 'python scrape_to_firestore.py' to populate the database.")
+            print("   See 'python scrape_to_firestore.py --help' for import options.")
         else:
             print(f"✅ Firestore collection '{COLLECTION_NAME}' is accessible and contains data.")
     except Exception as e:
@@ -357,8 +328,6 @@ def stream_import(generate):
     return Response(stream_with_context(safe_stream()), mimetype="text/plain")
 
 
-# --- Auth Decorator ---
-# --- Helper Functions ---
 def extract_index_error_info(error: Exception):
     """Return dict with info when Firestore reports a missing composite index."""
     message = str(error)
@@ -628,8 +597,6 @@ def playing_mode():
 
     user = current_user()
 
-    # --- Get Filter Criteria ---
-    # Filters can come from a POST (submitting the filter form) or GET (direct link, or redirect after save)
     source = request.form if request.method == 'POST' else request.args
 
     current_filters = play_filters(source, request.method == 'POST')
@@ -721,8 +688,7 @@ def admin_mode():
         }
 
         # Sort genres by count descending
-        sorted_genres = sorted(genre_counts.items(), key=lambda x: x[1], reverse=True)
-        for genre, count in sorted_genres:
+        for genre, count in sorted(genre_counts.items(), key=lambda x: x[1], reverse=True):
             stats['genre_stats'].append({
                 'name': genre,
                 'count': count,
@@ -1251,7 +1217,7 @@ def import_playlist():
         yield f"📥 Fetching playlist {playlist_id}...\n"
         try:
             ids = fetch_playlist_video_ids(yt, playlist_id)
-        except Exception as e:
+        except Exception:
             yield "❌ Could not fetch playlist.\n"
             return
 
@@ -1259,7 +1225,6 @@ def import_playlist():
             yield "⚠️ No videos found in playlist or playlist is private.\n"
             return
 
-        # Initialize AI model for consistency
         model = init_ai_model(db.project)
 
         if limit and limit > 0:
@@ -1370,6 +1335,5 @@ def run_scraper():
     return stream_import(generate)
 
 if __name__ == "__main__":
-    # Use PORT environment variable for Cloud Run
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)

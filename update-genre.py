@@ -2,10 +2,6 @@ import argparse
 import sys
 import time
 
-# Google Cloud imports
-from google.cloud import firestore
-
-# Local application imports
 from ingestion import (
     AI_MODEL_NAME,
     COLLECTION_NAME,
@@ -16,10 +12,6 @@ from ingestion import (
     init_firestore_db,
     predict_genre,
 )
-
-# --- Configuration ---
-# Configure the preferred AI model for genre classification.
-# The script will re-evaluate any document that was last evaluated with a different model.
 
 
 def ask_for_confirmation(prompt: str) -> bool:
