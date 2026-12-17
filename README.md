@@ -12,6 +12,8 @@ Build your own music video channel. Collect videos from Substack, YouTube playli
 
 `/admin` shows personal statistics. Users can request imports and delete their accounts. Administrators can import videos, review requests, manage users and open the sortable catalog at `/admin/database`.
 
+These screenshots use sample data. Select an image to view it at full size.
+
 <table>
   <tr>
     <th>rate</th>
@@ -19,9 +21,9 @@ Build your own music video channel. Collect videos from Substack, YouTube playli
     <th>admin</th>
   </tr>
   <tr>
-    <td valign="top"><img src="prism-ss-rate.png" alt="rate videos"></td>
-    <td valign="top"><img src="prism-ss-play.png" alt="filter and play videos"></td>
-    <td valign="top"><img src="prism-ss-admin.png" alt="admin section"></td>
+    <td valign="top" width="33%"><a href="prism-ss-rate.png"><img src="prism-ss-rate.png" alt="Rate music and video separately and review the suggested genre"></a></td>
+    <td valign="top" width="33%"><a href="prism-ss-play.png"><img src="prism-ss-play.png" alt="Play a playlist filtered by minimum scores and 4K+ availability"></a></td>
+    <td valign="top" width="33%"><a href="prism-ss-admin.png"><img src="prism-ss-admin.png" alt="View rating and genre statistics, import videos and manage users"></a></td>
   </tr>
 </table>
 
