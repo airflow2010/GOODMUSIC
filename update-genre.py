@@ -20,7 +20,6 @@ from ingestion import (
 # --- Configuration ---
 # Configure the preferred AI model for genre classification.
 # The script will re-evaluate any document that was last evaluated with a different model.
-PREFERRED_AI_MODEL = AI_MODEL_NAME
 
 
 def ask_for_confirmation(prompt: str) -> bool:
@@ -37,14 +36,14 @@ def ask_for_confirmation(prompt: str) -> bool:
 def main():
     """
     Iterates through music videos in Firestore and re-evaluates the genre
-    if the AI model used previously differs from the configured PREFERRED_AI_MODEL.
+    if the AI model used previously differs from the configured AI_MODEL_NAME.
     """
     parser = argparse.ArgumentParser(description="Update AI-derived genre metadata in Firestore.")
     parser.add_argument("--auto-accept", action="store_true", help="Apply AI suggestions without prompting.")
     args = parser.parse_args()
 
     print("🚀 Starting Genre Update Script...")
-    print(f"   - Preferred AI Model: {PREFERRED_AI_MODEL}")
+    print(f"   - Preferred AI Model: {AI_MODEL_NAME}")
     print(f"   - Target Collection: {COLLECTION_NAME}")
     print(f"   - Auto-accept: {'yes' if args.auto_accept else 'no'}")
     print("-" * 50)
@@ -94,11 +93,11 @@ def main():
         print(f"\n[{i+1}/{total_docs}] Processing Video: {video_id} ({doc_data.get('title', 'No Title')})")
 
         # 4. Check if re-evaluation is needed
-        if old_ai_model == PREFERRED_AI_MODEL:
-            print(f"   ✅ Video {video_id} already evaluated with {PREFERRED_AI_MODEL}. Skipping.")
+        if old_ai_model == AI_MODEL_NAME:
+            print(f"   ✅ Video {video_id} already evaluated with {AI_MODEL_NAME}. Skipping.")
             continue
 
-        print(f"   🔄 Model mismatch ('{old_ai_model}' vs '{PREFERRED_AI_MODEL}'). Re-evaluating genre...")
+        print(f"   🔄 Model mismatch ('{old_ai_model}' vs '{AI_MODEL_NAME}'). Re-evaluating genre...")
 
         # 5. Re-evaluate using the "ID + Metadata + Audio" scenario
         metadata = get_video_metadata(youtube, video_id)
@@ -128,7 +127,7 @@ def main():
         updates = {}
 
         if new_genre == old_genre:
-            print(f"   - ✅ {PREFERRED_AI_MODEL} resulted in the same genre-classification as {old_ai_model}: {new_genre}.")
+            print(f"   - ✅ {AI_MODEL_NAME} resulted in the same genre-classification as {old_ai_model}: {new_genre}.")
             print(f"   - old remark: {old_remark}")
             print(f"   - new remark: {new_remark}")
 
@@ -136,7 +135,7 @@ def main():
                 updates = {
                     "genre_ai_remarks": new_remark,
                     "genre_ai_fidelity": new_fidelity,
-                    "ai_model": PREFERRED_AI_MODEL,
+                    "ai_model": AI_MODEL_NAME,
                     "artist": new_artist,
                     "track": new_track,
                 }
@@ -154,7 +153,7 @@ def main():
                     "genre": new_genre,
                     "genre_ai_remarks": new_remark,
                     "genre_ai_fidelity": new_fidelity,
-                    "ai_model": PREFERRED_AI_MODEL,
+                    "ai_model": AI_MODEL_NAME,
                     "artist": new_artist,
                     "track": new_track,
                 }

@@ -366,7 +366,7 @@ def process_post_to_firestore(
     post: dict,
     html_text: str,
     max_new_entries: int = 0,
-    model_name: str = "unknown",
+    model_name: str = AI_MODEL_NAME,
     audio_failure_continue_prompt: Optional[Callable[[str], bool]] = None,
 ) -> Tuple[int, bool]:
     _, video_ids = extract_from_html_text(html_text)

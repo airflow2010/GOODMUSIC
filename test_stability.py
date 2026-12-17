@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import audio_download
 import ingestion
 import migrate_ratings
 import ratings
@@ -364,10 +365,25 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(summary["errors"], 1)
 
 
+class AnalysisTests(unittest.TestCase):
+    def test_sdk_and_json_responses_share_genre_validation(self):
+        import json
+        data = dict(genre=" Pop ", fidelity=90, remarks="ok", artist="A", track="T")
+        for parsed in (data, ingestion.MusicAnalysis(**data), None):
+            response = Mock(parsed=parsed, text="```json\n" + json.dumps(data) + "\n```")
+            self.assertEqual(ingestion.parse_music_analysis(response), ("Pop", 90, "ok", "A", "T"))
+        data["genre"] = "Unrecognized"
+        parts = [Mock(thought=True, text="ignored"), Mock(thought=False, text=json.dumps(data))]
+        response = Mock(parsed=None, text=None, candidates=[Mock(content=Mock(parts=parts))])
+        self.assertEqual(ingestion.parse_music_analysis(response)[0], "Unknown")
+        with self.assertRaises(ValueError):
+            ingestion.parse_music_analysis(Mock(parsed=None, text="", candidates=[]))
+
+
 class AudioTests(unittest.TestCase):
     def setUp(self):
         self.directories = []
-        self.download = self.enterContext(patch.object(ingestion, "_attempt_download", side_effect=self.write_audio))
+        self.download = self.enterContext(patch.object(audio_download, "_attempt_download", side_effect=self.write_audio))
 
     def write_audio(self, video_id, directory, use_cookies, video_fields):
         self.directories.append(directory)
@@ -381,8 +397,8 @@ class AudioTests(unittest.TestCase):
             self.assertFalse(directory.exists())
 
     def test_overlapping_downloads_of_same_video(self):
-        with ingestion.download_audio_for_analysis("same") as (first, _):
-            with ingestion.download_audio_for_analysis("same") as (second, _):
+        with audio_download.download_audio_for_analysis("same") as (first, _):
+            with audio_download.download_audio_for_analysis("same") as (second, _):
                 self.assertNotEqual(first, second)
             self.assertFalse(Path(second).exists())
             self.assertEqual(Path(first).read_bytes(), b"audio")
@@ -410,10 +426,10 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(ingestion.predict_genre(model, "video", "title"), (None, "audio_download_failed"))
         model.models.generate_content.assert_not_called()
 
-    @patch("ingestion.os.path.exists", return_value=True)
+    @patch("audio_download.os.path.exists", return_value=True)
     def test_cookie_retry_preserves_size_error(self, exists):
         self.download.side_effect = [(None, "progressive_fallback_too_large"), (None, "audio_download_failed")]
-        with ingestion.download_audio_for_analysis("video") as result:
+        with audio_download.download_audio_for_analysis("video") as result:
             self.assertEqual(result, (None, "progressive_fallback_too_large"))
         self.assertEqual([call.args[2] for call in self.download.call_args_list], [False, True])
 

@@ -11,7 +11,6 @@ from ingestion import generate_content, init_ai_model, init_firestore_db, AI_MOD
 
 # ====== Configuration ======
 COLLECTION_NAME = "musicvideos"
-MODEL_NAME = AI_MODEL_NAME
 
 class ArtistTrack(BaseModel):
     artist: str = Field(description="The name of the artist or band.")
@@ -36,7 +35,7 @@ def predict_artist_track(client, video_id: str, video_title: str) -> tuple[str, 
     )
 
     try:
-        response = generate_content(client, model=MODEL_NAME, contents="".join(prompt_parts), config=config)
+        response = generate_content(client, model=AI_MODEL_NAME, contents="".join(prompt_parts), config=config)
     except Exception as error:
         print(f"AI error ({type(error).__name__})")
         return "", ""
@@ -108,7 +107,7 @@ def main():
         
         # 1. Backfill ai_model
         if missing_ai_model:
-             updates["ai_model"] = MODEL_NAME
+             updates["ai_model"] = AI_MODEL_NAME
         
         # 2. Backfill artist/track using AI
         if missing_artist or missing_track:

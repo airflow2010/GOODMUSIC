@@ -4,6 +4,7 @@
 !.dockerignore
 !requirements.txt
 !ingestion.py
+!audio_download.py
 !auth.py
 !catalog_cache.py
 !ratings.py

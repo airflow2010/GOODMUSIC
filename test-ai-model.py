@@ -1,22 +1,25 @@
 import argparse
-import json
 import os
 import sys
 import time, concurrent.futures
-from typing import Optional, List
+from typing import Optional
 
 # --- GOOGLE GENAI SDK ---
 from google import genai
 from google.genai import types
 
-# --- PYDANTIC (For Structured Outputs) ---
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from ingestion import generate_content, gemini_client, download_audio_for_analysis, get_gcp_secret, get_video_metadata, get_youtube_service
+from audio_download import download_audio_for_analysis
+from ingestion import (
+    AI_MODEL_NAME, ALLOWED_GENRES, MusicAnalysis as ProductionAnalysis, analysis_config,
+    generate_content, gemini_client, get_gcp_secret, get_video_metadata, get_youtube_service,
+    parse_music_analysis,
+)
 
 AI_MODELS = [
     "gemini-3.5-flash",
-    "gemini-3-flash-preview",
+    AI_MODEL_NAME,
     "gemini-3.1-pro-preview",
 ]
 
@@ -26,30 +29,15 @@ ERROR_REMARK_PREFIXES = (
     "Audio read error:",
 )
 
-# ---------------------------------------------------------------------------
-#  DATA MODELS (Structured Output Schema)
-# ---------------------------------------------------------------------------
 
-class MusicAnalysis(BaseModel):
-    genre: str = Field(description="The music genre. Must be one of the allowed genres or 'Unknown'.")
-    fidelity: int = Field(description="Confidence score between 0 and 100.")
+class MusicAnalysis(ProductionAnalysis):
+    # Keep the benchmark's shorter schema instruction for comparable results.
     remarks: str = Field(description="Short reasoning (1-2 sentences) for the classification.")
-    artist: str = Field(description="The name of the artist, or empty string if unknown.")
-    track: str = Field(description="The name of the track, or empty string if unknown.")
 
-# ---------------------------------------------------------------------------
-#  AI LOGIC (Updated for Structured Outputs)
-# ---------------------------------------------------------------------------
 
 def predict_genre(client: genai.Client, model_name: str, video_id: Optional[str], video_title: str = None, video_description: str = None, audio_path: str = None) -> Optional[tuple[str, int, str, str, str]]:
     """Uses Gemini to predict genre using strict Structured Output enforcement."""
     
-    allowed_genres = [
-        "Avant-garde & experimental", "Blues", "Classical", "Country",
-        "Easy listening", "Electronic", "Folk", "Hip hop",
-        "Jazz", "Pop", "R&B & soul", "Rock", "Metal", "Punk",
-    ]
-
     # 1. Construct the Prompt
     prompt_text = "Categorize the music genre of the song"
     if video_id:
@@ -59,7 +47,7 @@ def predict_genre(client: genai.Client, model_name: str, video_id: Optional[str]
     
     # Specific instructions
     instruction_text = (
-        f'\n\nFor "genre", select ONE of {", ".join(allowed_genres)}. Use "Unknown" if unsure.\n'
+        f'\n\nFor "genre", select ONE of {", ".join(ALLOWED_GENRES)}. Use "Unknown" if unsure.\n'
         'IMPORTANT: Do not hallucinate. If you don\'t know, return "Unknown".'
     )
 
@@ -81,76 +69,14 @@ def predict_genre(client: genai.Client, model_name: str, video_id: Optional[str]
 
     contents.append(types.Part.from_text(text=prompt_text + instruction_text))
 
-    # 2. Configure Thinking & Schema
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=MusicAnalysis  # <--- Strictly enforces the Pydantic model
-    )
-    
-    if "gemini-3" in model_name:
-        config.thinking_config = types.ThinkingConfig(
-            include_thoughts=True,
-            thinking_level="HIGH"
-        )
-
+    config = analysis_config(model_name, MusicAnalysis)
     try:
         response = generate_content(client, model=model_name, contents=contents, config=config)
     except Exception as error:
         return "Unknown", 0, f"API Error: {type(error).__name__}", "", ""
 
     try:
-        # 4. Extract "Thoughts" (Gemini 3 specific)
-        thoughts_text = ""
-        if response.candidates and response.candidates[0].content.parts:
-            for part in response.candidates[0].content.parts:
-                if getattr(part, 'thought', False):
-                     thoughts_text += f"[Internal Thought]: {part.text}\n"
-
-        # 5. Parse JSON. Prefer SDK parsed output when available, and fall
-        # back to the non-thought response text for models that include
-        # thinking parts.
-        parsed_response = getattr(response, "parsed", None)
-        if isinstance(parsed_response, MusicAnalysis):
-            analysis = parsed_response
-        elif isinstance(parsed_response, dict):
-            analysis = MusicAnalysis(**parsed_response)
-        else:
-            text = (response.text or "").strip()
-            if not text and response.candidates and response.candidates[0].content.parts:
-                text = "".join(
-                    part.text or ""
-                    for part in response.candidates[0].content.parts
-                    if not getattr(part, "thought", False)
-                ).strip()
-
-            if not text:
-                finish_reason = None
-                if response.candidates:
-                    finish_reason = getattr(response.candidates[0], "finish_reason", None)
-                return "Unknown", 0, f"Processing Error: empty response text (finish_reason={finish_reason})", "", ""
-        
-            # Clean markdown code blocks just in case (though schema usually prevents them)
-            if text.startswith("```json"):
-                text = text.replace("```json", "").replace("```", "").strip()
-            elif text.startswith("```"):
-                text = text.replace("```", "").strip()
-
-            parsed_dict = json.loads(text)
-
-            # Verify it matches our Pydantic model (extra validation layer)
-            analysis = MusicAnalysis(**parsed_dict)
-
-        genre = analysis.genre
-        # Post-process genre to ensure it's in our allowed list
-        if genre not in allowed_genres and genre != "Unknown":
-            genre = "Unknown"
-
-        fidelity = analysis.fidelity
-        
-        remarks = analysis.remarks
-
-        return genre, fidelity, remarks, analysis.artist, analysis.track
-
+        return parse_music_analysis(response)
     except Exception as e:
         return "Unknown", 0, f"Processing Error: {str(e)}", "", ""
 

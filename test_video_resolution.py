@@ -42,8 +42,8 @@ class ResolutionTests(unittest.TestCase):
         self.assertIsNone(fetch_resolution("video", session))
 
     @patch("ingestion.commit_catalog_batch")
-    @patch("ingestion.shutil.which", return_value=None)
-    @patch("ingestion.yt_dlp.YoutubeDL")
+    @patch("audio_download.shutil.which", return_value=None)
+    @patch("audio_download.yt_dlp.YoutubeDL")
     def test_import_uses_full_list_even_when_downloading_audio(self, ydl, which, bump):
         db = Mock()
         doc = db.collection.return_value.document.return_value
@@ -65,7 +65,9 @@ class ResolutionTests(unittest.TestCase):
             ]}
 
         extract.side_effect = download
-        result = ingestion.ingest_single_video(db, None, "video", "test", model)
+        result = ingestion.ingest_single_video(db, None, "video", "test", model, model_name="test-model")
+        self.assertEqual(model.models.generate_content.call_args.kwargs["model"], "test-model")
+        self.assertEqual(result["data"]["ai_model"], "test-model")
         self.assertEqual(result["status"], "added")
         self.assertEqual(db.batch.return_value.create.call_args.args[1]["youtube_max_resolution"], 2160)
         self.assertEqual(extract.call_count, 2)
