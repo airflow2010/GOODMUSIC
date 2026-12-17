@@ -32,26 +32,54 @@ def lookup(video_id, session):
             return None
 
 
+def lookup_group(group, session, delay, control_id):
+    """Retry a full batch with no usable player data, even on HTTP 200."""
+    for pause in (0, 600, 1800, 3600):
+        if pause:
+            print(f"No usable YouTube formats. Pausing for {pause}s before retrying.", flush=True)
+            time.sleep(pause)
+            if control_id and not lookup(control_id, session):
+                continue
+        results = []
+        for doc in group:
+            if results or (pause and control_id):
+                time.sleep(delay)
+            results.append(lookup(doc.id, session))
+        if any(results) or len(group) < 25:
+            return results
+        if pause and control_id:
+            # A known video worked, so these IDs may be individually unavailable.
+            return results
+    raise RuntimeError("YouTube still provides no formats after retries. Resume later.")
+
+
 def backfill(db, session, *, limit=0, dry_run=False, delay=2):
     # Finish the Firestore stream before starting potentially slow network lookups.
     docs = db.collection(COLLECTION_NAME).select(["youtube_max_resolution"]).stream()
-    pending = [doc for doc in docs if not (doc.to_dict() or {}).get("youtube_max_resolution")]
-    if limit:
-        pending = pending[:limit]
+    pending = []
+    control_id = None
+    for doc in docs:
+        if (doc.to_dict() or {}).get("youtube_max_resolution"):
+            control_id = control_id or doc.id
+        else:
+            pending.append(doc)
+            if limit and len(pending) >= limit:
+                break
     print(f"{db.project}: {len(pending)} videos to check" + (" (dry run)" if dry_run else ""))
     found = four_k = failures = 0
     for start in range(0, len(pending), 25):
         group = pending[start:start + 25]
+        if start:
+            time.sleep(delay)
+        results = lookup_group(group, session, delay, control_id)
         updates = {}
-        for doc in group:
-            if found or failures:
-                time.sleep(delay)
-            resolution = lookup(doc.id, session)
+        for doc, resolution in zip(group, results):
             if not resolution:
                 print(f"{doc.id}: unknown")
                 failures += 1
                 continue
             found += 1
+            control_id = doc.id
             four_k += resolution >= 2160
             updates[doc.reference] = resolution
             if dry_run:
@@ -62,8 +90,6 @@ def backfill(db, session, *, limit=0, dry_run=False, delay=2):
                 batch.update(reference, {"youtube_max_resolution": resolution})
             commit_catalog_batch(db, batch)
         print(f"{found + failures}/{len(pending)} checked, {found} resolved, {four_k} 4K+, {failures} unknown", flush=True)
-        if not updates and len(group) == 25:
-            raise RuntimeError("No resolutions found in 25 videos. Check YouTube access before retrying.")
     return failures
 
 

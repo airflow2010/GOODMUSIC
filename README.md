@@ -333,6 +333,8 @@ The script reads YouTube watch pages without downloading media or calling Gemini
 
 Lookups run sequentially with a two-second pause by default. Increase `--delay` if needed. The script backs off on HTTP 429 and exits with a nonzero status if lookups remain unresolved. For videos requiring sign-in, retry with `--cookies cookies.txt` using a valid Netscape cookie file.
 
+If all 25 lookups in a batch return no quality data, the script pauses for 10 minutes. When possible, it checks a previously resolved video before retrying the batch. If the check succeeds, the script retries the batch once and continues past unavailable videos. If access still fails, it waits another 30 minutes and then 60 minutes before the final attempt. Previously saved results survive a restart.
+
 ### 2) Flask UI
 
 `prism-gui.py` serves:

@@ -92,6 +92,40 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(backfill_resolutions.lookup("id", Mock()), 1080)
         sleep.assert_called_once_with(120)
 
+    @patch("backfill_resolutions.time.sleep")
+    @patch("backfill_resolutions.lookup")
+    def test_empty_batch_recovers_without_double_counting(self, lookup, sleep):
+        docs = [Mock(id=str(i)) for i in range(25)]
+        lookup.side_effect = [None] * 25 + [None, 1080] + [2160] * 25
+        results = backfill_resolutions.lookup_group(docs, Mock(), 4, "control")
+        self.assertEqual(results, [2160] * 25)
+        sleep.assert_any_call(600)
+        sleep.assert_any_call(1800)
+        self.assertEqual(lookup.call_args_list[25].args[0], "control")
+
+    @patch("backfill_resolutions.time.sleep")
+    @patch("backfill_resolutions.lookup")
+    def test_unavailable_batch_does_not_block_next_video(self, lookup, sleep):
+        db = Mock()
+        docs = [Mock(id=str(i)) for i in range(27)]
+        for doc in docs:
+            doc.to_dict.return_value = {}
+        docs[0].to_dict.return_value = {"youtube_max_resolution": 1080}
+        db.collection.return_value.select.return_value.stream.return_value = docs
+        lookup.side_effect = [None] * 25 + [1080] + [None] * 25 + [2160]
+        with patch("backfill_resolutions.commit_catalog_batch") as bump:
+            self.assertEqual(backfill_resolutions.backfill(db, Mock()), 25)
+            bump.assert_called_once_with(db, db.batch.return_value)
+        db.batch.return_value.update.assert_called_once_with(docs[-1].reference, {"youtube_max_resolution": 2160})
+
+    @patch("backfill_resolutions.time.sleep")
+    @patch("backfill_resolutions.lookup", return_value=None)
+    def test_persistent_outage_stops_after_control_checks(self, lookup, sleep):
+        docs = [Mock(id=str(i)) for i in range(25)]
+        with self.assertRaisesRegex(RuntimeError, "after retries"):
+            backfill_resolutions.lookup_group(docs, Mock(), 4, "control")
+        self.assertEqual(lookup.call_count, 28)
+
     @patch("backfill_resolutions.commit_catalog_batch")
     @patch("backfill_resolutions.lookup")
     def test_backfill_only_updates_missing_successful_results(self, lookup, bump):
