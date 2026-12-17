@@ -1,4 +1,5 @@
 import os
+import math
 import json
 import base64
 import secrets
@@ -13,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 from typing import Optional
 
 from flask import Flask, render_template, request, redirect, url_for, Response, stream_with_context, session, g
-from werkzeug.exceptions import ServiceUnavailable
+from werkzeug.exceptions import ServiceUnavailable, TooManyRequests
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 from authlib.integrations.flask_client import OAuth
@@ -51,6 +52,9 @@ MAX_IMPORT_NOTES_LEN = 500
 MAX_IMPORT_VIDEO_IDS = 50
 
 RATE_LIMIT_BUCKETS = {}
+RATE_LIMIT_LOCK = threading.Lock()
+MAX_RATE_KEYS = 4096
+next_rate_cleanup = 0
 
 CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "3600"))
 CACHE_VERSION_CHECK_SECONDS = int(os.environ.get("CACHE_VERSION_CHECK_SECONDS", "5"))
@@ -256,9 +260,6 @@ def check_firestore_access(db_client):
 
 
 def get_client_ip() -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
     return request.remote_addr or "unknown"
 
 
@@ -280,17 +281,55 @@ def validate_csrf() -> bool:
     return secrets.compare_digest(token, submitted)
 
 
-def rate_limit_exceeded(key: str, limit: int, window_seconds: int) -> bool:
-    now = time.time()
-    bucket = RATE_LIMIT_BUCKETS.get(key, [])
-    bucket = [ts for ts in bucket if now - ts < window_seconds]
-    RATE_LIMIT_BUCKETS[key] = bucket
-    return len(bucket) >= limit
+def reserve_attempt(keys, limit, window):
+    """Reserve all dimensions together. Only successful Basic logins release early."""
+    global next_rate_cleanup
+    with RATE_LIMIT_LOCK:
+        now = time.monotonic()
+        if now >= next_rate_cleanup:
+            for key, bucket in list(RATE_LIMIT_BUCKETS.items()):
+                if not bucket or bucket[-1] <= now:
+                    del RATE_LIMIT_BUCKETS[key]
+            next_rate_cleanup = now + 60
+        missing = 0
+        retry = 0
+        for key in keys:
+            bucket = RATE_LIMIT_BUCKETS.get(key)
+            if bucket is None:
+                missing += 1
+                continue
+            bucket[:] = [expiry for expiry in bucket if expiry > now]
+            if len(bucket) >= limit:
+                retry = max(retry, math.ceil(bucket[0] - now))
+        if retry or len(RATE_LIMIT_BUCKETS) + missing > MAX_RATE_KEYS:
+            raise TooManyRequests(retry_after=retry or 60)
+        expiry = now + window
+        for key in keys:
+            RATE_LIMIT_BUCKETS.setdefault(key, []).append(expiry)
+        return expiry
 
 
-def rate_limit_hit(key: str) -> None:
-    bucket = RATE_LIMIT_BUCKETS.setdefault(key, [])
-    bucket.append(time.time())
+def authenticate_basic_request():
+    auth = request.authorization
+    if not auth or auth.type != "basic":
+        return None
+    username = auth.username or ""
+    keys = (f"login:ip:{get_client_ip()}", f"login:user:{username[:320]}")
+    expiry = reserve_attempt(keys, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS)
+    user = resolve_basic_user(username, auth.password)
+    if user:
+        with RATE_LIMIT_LOCK:
+            for key in keys:
+                bucket = RATE_LIMIT_BUCKETS.get(key, [])
+                if expiry in bucket:
+                    bucket.remove(expiry)
+                    if not bucket:
+                        del RATE_LIMIT_BUCKETS[key]
+        if session.get("basic_user") != username:
+            session.clear()
+            session.update(basic_user=username, prefer_legacy=True)
+    return user
+
 
 def _normalize_cache_timestamp(value):
     if value is firestore.SERVER_TIMESTAMP:
@@ -484,7 +523,6 @@ def resolve_google_user(email: str) -> Optional[dict]:
 
 
 def resolve_request_user() -> Optional[dict]:
-    g.auth_rate_limited = False
     email = session.get("google_user")
     if email:
         # Only the OAuth callback may register users. Recheck access on every request.
@@ -497,22 +535,7 @@ def resolve_request_user() -> Optional[dict]:
         session.clear()
         session["google_attempted"] = True
         return None
-    auth = request.authorization
-    if auth:
-        ip = get_client_ip()
-        ip_key = f"login:ip:{ip}"
-        user_key = f"login:user:{auth.username}"
-        if rate_limit_exceeded(ip_key, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS) or rate_limit_exceeded(
-            user_key, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS
-        ):
-            g.auth_rate_limited = True
-            return None
-        user = resolve_basic_user(auth.username, auth.password)
-        if user:
-            return user
-        rate_limit_hit(ip_key)
-        rate_limit_hit(user_key)
-    return None
+    return authenticate_basic_request()
 
 
 def current_user() -> dict:
@@ -572,7 +595,11 @@ VIDEO_RATINGS = {
 # --- Flask App Initialization ---
 app = Flask(__name__)
 app.secret_key = FLASK_SECRET_KEY
-app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+proxy_hops = int(os.environ.get("TRUSTED_PROXY_HOPS", "1" if os.environ.get("K_SERVICE") else "0"))
+if proxy_hops > 0:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops, x_proto=1, x_host=0)
+if os.environ.get("TRUSTED_HOSTS"):
+    app.config["TRUSTED_HOSTS"] = [host.strip() for host in os.environ["TRUSTED_HOSTS"].split(",")]
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 if os.environ.get("K_SERVICE") or os.environ.get("FORCE_HTTPS") == "1":
@@ -619,15 +646,11 @@ else:
 
 @app.after_request
 def add_security_headers(response):
-    if request.is_secure or request.headers.get("X-Forwarded-Proto", "") == "https":
+    if request.is_secure:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 # --- Auth Decorator ---
-def check_auth(username, password):
-    """Checks if the username and password are correct."""
-    return resolve_basic_user(username, password) is not None
-
 def authenticate():
     """Sends a 401 response that enables basic auth."""
     return Response(
@@ -643,9 +666,6 @@ def requires_auth(f):
             g.current_user = user
             touch_user_activity(user)
             return f(*args, **kwargs)
-
-        if getattr(g, "auth_rate_limited", False):
-            return Response("Too many login attempts. Please try again later.", 429)
 
         if GOOGLE_AUTH_ENABLED and not session.get('prefer_legacy'):
             if session.get('google_attempted'):
@@ -940,12 +960,8 @@ def login_google():
         print("⚠️  Google Login requested but 'google' client is not initialized.")
         return redirect(url_for('index'))
 
-    ip = get_client_ip()
-    ip_key = f"login_google:ip:{ip}"
-    if rate_limit_exceeded(ip_key, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS):
-        return Response("Too many login attempts. Please try again later.", 429)
-    rate_limit_hit(ip_key)
-    
+    reserve_attempt((f"login_google:ip:{get_client_ip()}",), LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS)
+
     extra_params = {"prompt": "select_account"} if session.get("google_user") else {}
     session.clear()
     session["google_attempted"] = True
@@ -982,20 +998,8 @@ def auth_google_callback():
 def login_legacy():
     session.clear()
     session['prefer_legacy'] = True
-    auth = request.authorization
-    if auth:
-        ip = get_client_ip()
-        ip_key = f"login:ip:{ip}"
-        user_key = f"login:user:{auth.username}"
-        if rate_limit_exceeded(ip_key, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS) or rate_limit_exceeded(
-            user_key, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS
-        ):
-            return Response("Too many login attempts. Please try again later.", 429)
-    if auth and check_auth(auth.username, auth.password):
+    if authenticate_basic_request():
         return redirect(url_for('rating_mode'))
-    if auth:
-        rate_limit_hit(ip_key)
-        rate_limit_hit(user_key)
     return authenticate()
 
 @app.post('/logout')
@@ -1396,11 +1400,6 @@ def request_import():
     ip = get_client_ip()
     user_key = f"import_request:user:{user.get('id')}"
     ip_key = f"import_request:ip:{ip}"
-    if rate_limit_exceeded(user_key, IMPORT_REQUEST_RATE_LIMIT, IMPORT_REQUEST_WINDOW_SECONDS) or rate_limit_exceeded(
-        ip_key, IMPORT_REQUEST_RATE_LIMIT, IMPORT_REQUEST_WINDOW_SECONDS
-    ):
-        return redirect(url_for("admin_mode", request_message="Too many import requests. Please try again later."))
-
     if request_type == "substack":
         parsed = urlparse(payload)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -1427,8 +1426,7 @@ def request_import():
                 return redirect(url_for("admin_mode", request_message="Invalid video ID format."))
         payload = ", ".join(ids)
 
-    rate_limit_hit(user_key)
-    rate_limit_hit(ip_key)
+    reserve_attempt((user_key, ip_key), IMPORT_REQUEST_RATE_LIMIT, IMPORT_REQUEST_WINDOW_SECONDS)
 
     data = {
         "requested_by": user.get("id"),

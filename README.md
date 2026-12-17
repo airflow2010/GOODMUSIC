@@ -373,3 +373,7 @@ You will get a dynamic URL which you can then use to access the app. You can map
 ## Troubleshooting
 - “Video unavailable” in the UI: check the console for YouTube player errors; embedding may be blocked or the video ID malformed.
 - Firestore permission errors: ensure the Firestore API is enabled and ADC credentials belong to a project with database access.
+
+### Reverse proxies and request limits
+
+Local Flask ignores forwarded headers by default. Cloud Run defaults to one trusted proxy. Set `TRUSTED_PROXY_HOPS` to the verified number of trusted forwarding hops for client IPs, or zero for direct connections. With a proxy, only the last forwarded scheme is used. The application ignores forwarded hosts. Set `TRUSTED_HOSTS` to the comma-separated public hostnames, including any Cloud Run and custom domains used for login. Login and import limits apply per worker and reset on restart. A 429 response includes the retry delay in seconds.

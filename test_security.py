@@ -75,3 +75,45 @@ class LoginTests(GuiTests):
         self.user.get.return_value.exists = False
         self.assertIsNone(self.gui.resolve_basic_user("tester", "bad"))
         self.assertEqual(self.gui.resolve_basic_user("tester", "test")["role"], "admin")
+
+
+class RateTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(self.gui, "RATE_LIMIT_BUCKETS", {}))
+        self.enterContext(patch.object(self.gui, "next_rate_cleanup", 0))
+        self.enterContext(patch.object(self.gui, "GOOGLE_AUTH_ENABLED", False))
+
+    def test_limit_is_shared_across_routes_and_ignores_forwarded_headers_locally(self):
+        client = self.gui.app.test_client()
+        with patch.object(self.gui, "LOGIN_RATE_LIMIT", 1):
+            self.assertEqual(client.get("/login/legacy", auth=("tester", "bad")).status_code, 401)
+            response = client.get("/rate", auth=("other", "bad"), headers={"X-Forwarded-For": "192.0.2.1"})
+            self.assertEqual(response.status_code, 429)
+            self.assertGreater(int(response.headers["Retry-After"]), 0)
+
+    def test_concurrent_limit_and_expiry(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def attempt(_):
+            try:
+                self.gui.reserve_attempt(("ip", "user"), 5, 60)
+                return True
+            except self.gui.TooManyRequests:
+                return False
+
+        with patch.object(self.gui.time, "monotonic", return_value=100) as clock:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                self.assertEqual(sum(pool.map(attempt, range(50))), 5)
+            with patch.object(self.gui, "MAX_RATE_KEYS", 2):
+                with self.assertRaises(self.gui.TooManyRequests):
+                    self.gui.reserve_attempt(("new",), 5, 60)
+                clock.return_value += 61
+                self.gui.reserve_attempt(("new",), 5, 60)
+                self.assertEqual(list(self.gui.RATE_LIMIT_BUCKETS), ["new"])
+
+    def test_successful_logins_do_not_consume_quota(self):
+        self.db.collection.return_value.document.return_value.get.return_value.exists = False
+        with self.gui.app.test_request_context(headers={"Authorization": "Basic dGVzdGVyOnRlc3Q="}):
+            self.assertEqual(self.gui.resolve_request_user()["role"], "admin")
+        self.assertFalse(self.gui.RATE_LIMIT_BUCKETS)
