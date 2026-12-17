@@ -17,7 +17,7 @@ def rating_key_for_user_id(user_id: str) -> str:
     return token or "user"
 
 
-def ensure_admin_user(db, user_id: str, auth_provider: str) -> str:
+def ensure_admin_user(db, user_id: str, auth_provider: str, *, dry_run: bool) -> str:
     doc_ref = db.collection(USERS_COLLECTION).document(user_id)
     doc = doc_ref.get()
     existing = doc.to_dict() if doc.exists else {}
@@ -32,8 +32,13 @@ def ensure_admin_user(db, user_id: str, auth_provider: str) -> str:
         data["created_at"] = firestore.SERVER_TIMESTAMP
     if auth_provider == "google":
         data["email"] = user_id
-    doc_ref.set(data, merge=True)
-    bump_db_version(db)
+    changes = {key: value for key, value in data.items() if existing.get(key) != value}
+    if changes:
+        if dry_run:
+            print(f"[dry-run] update admin {user_id}: {list(changes)}")
+        else:
+            doc_ref.set(changes, merge=True)
+            bump_db_version(db)
     return rating_key
 
 
@@ -77,7 +82,7 @@ def main():
         print("❌ Failed to initialize Firestore.", file=sys.stderr)
         sys.exit(1)
 
-    rating_key = ensure_admin_user(db, admin_user, auth_provider)
+    rating_key = ensure_admin_user(db, admin_user, auth_provider, dry_run=args.dry_run)
 
     if args.remove_legacy:
         missing_count = 0
@@ -153,8 +158,8 @@ def main():
             else:
                 doc.reference.update(updates)
                 bump_db_version(db)
-                if "rand" in updates:
-                    updated_rand += 1
+            if "rand" in updates:
+                updated_rand += 1
 
     print(f"✅ Done. Migrated: {migrated}, Skipped: {skipped}, Rand updated: {updated_rand}, Legacy removed: {removed_legacy}")
 
