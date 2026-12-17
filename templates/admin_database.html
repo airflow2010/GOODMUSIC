@@ -44,6 +44,7 @@
                     <th class="sortable" aria-sort="none">video_id</th>
                     <th class="sortable data-table-col-shrink" aria-sort="none">artist</th>
                     <th class="sortable data-table-col-shrink" aria-sort="none">track</th>
+                    <th class="sortable" aria-sort="none">YouTube quality</th>
                     <th class="sortable" aria-sort="none">date_youtube</th>
                     <th class="sortable" aria-sort="none">date_substack</th>
                     <th class="sortable" aria-sort="none">date_prism</th>
@@ -68,6 +69,7 @@
                     <td data-label="track" data-sort="{{ row.track }}" class="data-table-col-shrink">
                         <span class="data-table-text-clip" title="{{ row.track }}">{{ row.track }}</span>
                     </td>
+                    <td data-label="YouTube quality" data-sort="{{ row.youtube_max_resolution or 0 }}">{% if row.youtube_max_resolution %}{{ row.youtube_max_resolution }}p{% else %}Unknown{% endif %}</td>
                     <td data-label="date_youtube" data-sort="{{ row.date_youtube }}">{{ row.date_youtube }}</td>
                     <td data-label="date_substack" data-sort="{{ row.date_substack }}">{{ row.date_substack }}</td>
                     <td data-label="date_prism" data-sort="{{ row.date_prism }}">{{ row.date_prism }}</td>

@@ -1,0 +1,186 @@
+"""Offline regression tests for video resolution ingestion, migration and play mode."""
+
+import importlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+
+import requests
+from bs4 import BeautifulSoup
+
+import backfill_resolutions
+import ingestion
+from video_resolution import fetch_resolution, max_resolution
+
+
+class ResolutionTests(unittest.TestCase):
+    def test_quality_labels_and_dimensions(self):
+        self.assertEqual(max_resolution([
+            {"format_note": "2160p60 HDR", "height": 1600},
+            {"qualityLabel": "1080p", "height": 1920},
+            {"vcodec": "none", "height": 4320},
+            {"format_id": "sb0", "height": 4320},
+        ]), 2160)
+        self.assertEqual(max_resolution([{"height": 2160, "width": 1080}]), 1080)
+        self.assertEqual(max_resolution([{"height": 4320, "width": 7680}]), 4320)
+        self.assertIsNone(max_resolution([{}, {"vcodec": "none"}]))
+
+    def test_watch_page_requires_matching_playable_video(self):
+        session = Mock()
+        player = {
+            "videoDetails": {"videoId": "video"},
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [{"qualityLabel": "2160p"}]},
+        }
+        response = session.get.return_value
+        response.text = "var ytInitialPlayerResponse = " + json.dumps(player) + ";</script>"
+        self.assertEqual(fetch_resolution("video", session), 2160)
+        self.assertIsNone(fetch_resolution("other", session))
+        player["playabilityStatus"]["status"] = "LOGIN_REQUIRED"
+        response.text = "var ytInitialPlayerResponse = " + json.dumps(player)
+        self.assertIsNone(fetch_resolution("video", session))
+
+    @patch("ingestion.bump_db_version")
+    @patch("ingestion.shutil.which", return_value=None)
+    @patch("ingestion.yt_dlp.YoutubeDL")
+    def test_import_uses_full_list_even_when_downloading_audio(self, ydl, which, bump):
+        db = Mock()
+        doc = db.collection.return_value.document.return_value
+        doc.get.return_value.exists = False
+        model = Mock()
+        model.models.generate_content.return_value.text = json.dumps({
+            "genre": "Pop", "artist": "A", "track": "B", "fidelity": 90, "remarks": "Test",
+        })
+        extract = ydl.return_value.__enter__.return_value.extract_info
+        with tempfile.TemporaryDirectory() as directory:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False, suffix=".m4a") as audio:
+                audio.write(b"audio")
+            extract.side_effect = [
+                {"formats": [
+                    {"format_id": "401", "height": 2160, "acodec": "none", "vcodec": "av1"},
+                    {"format_id": "140", "vcodec": "none", "acodec": "aac"},
+                ]},
+                {"filepath": audio.name},
+            ]
+            result = ingestion.ingest_single_video(db, None, Path(directory).name, "test", model)
+        self.assertEqual(result["status"], "added")
+        self.assertEqual(doc.set.call_args.args[0]["youtube_max_resolution"], 2160)
+        self.assertEqual(extract.call_count, 2)
+
+    @patch("ingestion.bump_db_version")
+    @patch("ingestion.predict_genre", return_value=(("Pop", 90, "Test", "A", "B"), None))
+    @patch("ingestion.fetch_resolution")
+    def test_import_with_audio_only(self, fetch, predict, bump):
+        db = Mock()
+        db.collection.return_value.document.return_value.get.return_value.exists = False
+        fetch.side_effect = [1440, requests.Timeout()]
+        result = ingestion.ingest_single_video(db, None, "video", "test")
+        self.assertEqual(result["data"]["youtube_max_resolution"], 1440)
+        result = ingestion.ingest_single_video(db, None, "other", "test")
+        self.assertEqual(result["status"], "added")
+        self.assertIsNone(result["data"].get("youtube_max_resolution"))
+
+    @patch("backfill_resolutions.time.sleep")
+    @patch("backfill_resolutions.fetch_resolution")
+    def test_retry_after(self, fetch, sleep):
+        response = Mock(status_code=429, headers={"Retry-After": "120"})
+        fetch.side_effect = [requests.HTTPError(response=response), 1080]
+        self.assertEqual(backfill_resolutions.lookup("id", Mock()), 1080)
+        sleep.assert_called_once_with(120)
+
+    @patch("backfill_resolutions.bump_db_version")
+    @patch("backfill_resolutions.lookup")
+    def test_backfill_only_updates_missing_successful_results(self, lookup, bump):
+        db = Mock()
+        docs = [Mock(id=str(i)) for i in range(3)]
+        for doc, value in zip(docs, (720, None, None)):
+            doc.to_dict.return_value = {"youtube_max_resolution": value} if value else {}
+        db.collection.return_value.select.return_value.stream.return_value = docs
+        lookup.side_effect = [2160, None, 2160, None]
+        backfill_resolutions.backfill(db, Mock(), delay=0, dry_run=True)
+        db.batch.assert_not_called()
+        bump.assert_not_called()
+        self.assertEqual(backfill_resolutions.backfill(db, Mock(), delay=0), 1)
+        db.batch.return_value.update.assert_called_once_with(docs[1].reference, {"youtube_max_resolution": 2160})
+        db.batch.return_value.commit.assert_called_once()
+        bump.assert_called_once_with(db)
+
+
+def load_test_gui():
+    exists = os.path.exists
+
+    def without_credentials(path):
+        return Path(path).name not in ("cookies.txt", ingestion.CLIENT_SECRETS_FILE) and exists(path)
+
+    with (
+        patch.dict(os.environ, ADMIN_USER="tester", ADMIN_PASSWORD="test", FLASK_SECRET_KEY="test"),
+        patch("ingestion.init_firestore_db", return_value=MagicMock(project=None)),
+        patch("subprocess.run", return_value=Mock(stdout="v22.0.0")),
+        patch("os.path.exists", side_effect=without_credentials),
+    ):
+        return importlib.import_module("prism-gui")
+
+
+class PlayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gui = load_test_gui()
+
+    def setUp(self):
+        self.client = self.gui.app.test_client()
+        self.videos = [
+            {"video_id": "unknown"},
+            {"video_id": "hd", "youtube_max_resolution": 1080},
+            {"video_id": "uhd", "youtube_max_resolution": 2160, "genre": "Rock"},
+            {"video_id": "8k", "youtube_max_resolution": 4320, "genre": "Pop"},
+        ]
+        cache = {"videos": self.videos, "by_id": {v["video_id"]: v for v in self.videos}}
+        self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", return_value=cache))
+        self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={
+            "id": "test", "rating_key": "test", "role": "admin",
+        }))
+        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.enterContext(patch.object(self.gui, "bump_db_version", return_value=1))
+        with self.client.session_transaction() as session:
+            session["_csrf_token"] = "token"
+
+    def playlist(self, response):
+        self.assertEqual(response.status_code, 200)
+        page = BeautifulSoup(response.data, "html.parser")
+        return {o["value"] for o in page.select("#selected_video_id option") if o["value"]}
+
+    def test_play_and_save(self):
+        self.assertEqual(self.playlist(self.client.get("/play?include_unrated=true")), {"unknown", "hd", "uhd", "8k"})
+        response = self.client.post("/play", data={
+            "csrf_token": "token", "include_unrated": "on", "four_k_only": "on",
+        })
+        self.assertEqual(self.playlist(response), {"uhd", "8k"})
+        page = BeautifulSoup(response.data, "html.parser")
+        self.assertTrue(page.select_one("#four_k_only").has_attr("checked"))
+        form = page.select_one("#rating-form")
+        fields = {i["name"]: i["value"] for i in form.select("input[type=hidden]")}
+        saved = self.client.post(form["action"], data=fields, follow_redirects=True)
+        self.assertEqual(self.playlist(saved), {"uhd", "8k"})
+        self.assertEqual(self.playlist(self.client.get(
+            "/play?include_unrated=true&four_k_only=true&genre_filter=Rock"
+        )), {"uhd"})
+
+    def test_export_uses_same_filter(self):
+        with patch.object(self.gui, "ingestion_get_youtube_service") as service:
+            yt = service.return_value
+            yt.playlistItems.return_value.list.return_value.execute.return_value = {"items": []}
+            yt.playlistItems.return_value.list_next.return_value = None
+            response = self.client.post("/export_playlist", data={
+                "csrf_token": "token", "include_unrated": "on", "four_k_only": "on", "playlist_id": "test",
+            })
+            calls = yt.playlistItems.return_value.insert.call_args_list
+            self.assertEqual({call.kwargs["body"]["snippet"]["resourceId"]["videoId"] for call in calls}, {"uhd", "8k"})
+            self.assertEqual(self.playlist(self.client.get(response.location)), {"uhd", "8k"})
+
+    def test_quality_visible_in_rate_and_admin(self):
+        self.assertIn(b"2160p", self.client.get("/rate?video_id=uhd").data)
+        page = BeautifulSoup(self.client.get("/admin/database").data, "html.parser")
+        self.assertEqual(page.select_one('td[data-sort="2160"]').text, "2160p")

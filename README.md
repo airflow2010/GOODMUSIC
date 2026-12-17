@@ -47,6 +47,7 @@ Not needed except if you are really curious:
 
 - `update-genre.py` — Re-evaluates genre classification for existing Firestore docs.
 - `update-db-fields.py` — Backfills missing artist/track/ai_model fields in Firestore.
+- `backfill_resolutions.py` — Looks up missing YouTube quality levels for existing videos.
 - `migrate_ratings.py` — Migrates legacy root-level ratings into per-user `ratings` maps and can backfill `rand`.
 - `test-ai-model.py` — CLI for comparing Gemini model outputs on sample videos.
 
@@ -203,6 +204,7 @@ Each document ID is the YouTube `video_id` (it is not stored as a field) and sto
 - `title`, `source` (Substack URL), `genre` (AI), `artist`, `track`
 - `ai_model`, `genre_ai_fidelity`, `genre_ai_remarks`
 - `date_prism`, `date_substack`, `date_youtube`, `rand` (for random selection)
+- `youtube_max_resolution` — highest available YouTube quality as an integer, e.g. `2160` for 4K. A missing value means the quality is unknown.
 
 User-specific ratings live inside the video document under `ratings.<rating_key>`:
 
@@ -318,12 +320,26 @@ Notes:
 - Uses ADC (`gcloud auth application-default login`) and optional `--project` override (or `GOOGLE_CLOUD_PROJECT`).
 - Needs `client_secret.json` for YouTube metadata; falls back gracefully if missing.
 
+### Backfill YouTube quality
+
+New imports read the highest video quality from the full yt-dlp format list before selecting the audio for analysis. To update existing documents, run the following commands with the same Firestore credentials used by the app.
+
+```bash
+python backfill_resolutions.py --dry-run --limit 10
+python backfill_resolutions.py
+```
+
+The script reads YouTube watch pages without downloading media or calling Gemini. It skips known values, updates only `youtube_max_resolution` on video documents and refreshes the cache version after each batch. Run it again after an interruption to pick up missing values. Use `--project PROJECT_ID` to select the project explicitly.
+
+Lookups run sequentially with a two-second pause by default. Increase `--delay` if needed. The script backs off on HTTP 429 and exits with a nonzero status if lookups remain unresolved. For videos requiring sign-in, retry with `--cookies cookies.txt` using a valid Netscape cookie file.
+
 ### 2) Flask UI
 
 `prism-gui.py` serves:
 
 - `/rate` — shows unrated videos (`date_rated` is null) to rate.
 - `/play` — lets you filter (genre, min ratings, favorites, unrated inclusion, rejected exclusion) and play/rate.
+  - **4K+ only** includes videos with a known YouTube quality of at least 2160p, including 8K. The filter also applies to playlist exports. The YouTube player still controls playback quality.
 - `/admin` — shows some statistics and allows importing videos
 
 ### 2a) Run the Flask UI locally

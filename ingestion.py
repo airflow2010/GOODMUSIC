@@ -21,6 +21,9 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import yt_dlp
+import requests
+
+from video_resolution import fetch_resolution, max_resolution
 
 load_dotenv()
 
@@ -644,7 +647,9 @@ def _resolve_downloaded_file_path(ydl, info: dict, video_id: str) -> Optional[st
     return candidate_paths[0] if candidate_paths else None
 
 
-def _attempt_download(video_id: str, use_cookies: bool) -> tuple[Optional[str], Optional[str]]:
+def _attempt_download(
+    video_id: str, use_cookies: bool, video_fields: Optional[dict] = None,
+) -> tuple[Optional[str], Optional[str]]:
     """A single download attempt, with or without cookies. Returns (path, error_code)."""
     # Enable JS challenge solving for YouTube (requires Node + EJS remote components).
     js_runtime_opts = {
@@ -684,6 +689,12 @@ def _attempt_download(video_id: str, use_cookies: bool) -> tuple[Optional[str], 
     if not info or "formats" not in info:
         print("     - ⚠️ No format information found.")
         return None, "audio_download_failed"
+
+    # Inspect the full list before the audio and file-size filters discard video streams.
+    if video_fields is not None:
+        resolution = max_resolution(info["formats"])
+        if resolution and resolution > video_fields.get("youtube_max_resolution", 0):
+            video_fields["youtube_max_resolution"] = resolution
 
     if use_cookies and is_hls_only_non_live_fallback(info):
         print("     - ⚠️ Authenticated extraction exposed only HLS fallback formats for a non-live video.")
@@ -890,10 +901,13 @@ def _attempt_download(video_id: str, use_cookies: bool) -> tuple[Optional[str], 
     return None, "audio_download_failed"
 
 
-def download_audio_for_analysis(video_id: str) -> tuple[Optional[str], Optional[str]]:
+def download_audio_for_analysis(
+    video_id: str, video_fields: Optional[dict] = None,
+) -> tuple[Optional[str], Optional[str]]:
     """
     Downloads the audio of a YouTube video to a temporary file for AI analysis.
     It first tries un-authenticated, then falls back to using cookies if that fails.
+    When supplied, video_fields collects the highest quality across both attempts.
     """
     # Clean up any previous attempts to ensure a fresh start
     for ext in ['.webm', '.mp4', '.m4a', '.m4a.part', '.part']:
@@ -907,7 +921,7 @@ def download_audio_for_analysis(video_id: str) -> tuple[Optional[str], Optional[
     # --- Attempt 1: Un-authenticated ---
     print("   - Attempting download without authentication...")
     error_codes = []
-    download_path, error_code = _attempt_download(video_id, use_cookies=False)
+    download_path, error_code = _attempt_download(video_id, use_cookies=False, video_fields=video_fields)
     if download_path:
         return download_path, None
     if error_code:
@@ -916,7 +930,7 @@ def download_audio_for_analysis(video_id: str) -> tuple[Optional[str], Optional[
     # --- Attempt 2: Authenticated (if cookies exist) ---
     if os.path.exists("cookies.txt"):
         print("\n   - Un-authenticated download failed. Retrying with authentication (cookies)...")
-        download_path, error_code = _attempt_download(video_id, use_cookies=True)
+        download_path, error_code = _attempt_download(video_id, use_cookies=True, video_fields=video_fields)
         if download_path:
             return download_path, None
         if error_code:
@@ -935,6 +949,7 @@ def predict_genre(
     video_id: str,
     video_title: str,
     video_description: str = "",
+    video_fields: Optional[dict] = None,
 ) -> tuple[Optional[tuple[str, int, str, str, str]], Optional[str]]:
     """Uses Gemini to predict genre, confidence, reasoning, artist, and track."""
     if not model:
@@ -957,7 +972,7 @@ def predict_genre(
         "Punk",
     ]
 
-    audio_path, audio_error = download_audio_for_analysis(video_id)
+    audio_path, audio_error = download_audio_for_analysis(video_id, video_fields=video_fields)
     
     # 1) Refrain from calling AI-API if audio download failed
     if not audio_path:
@@ -1089,7 +1104,8 @@ def ingest_single_video(
         return {"status": "unavailable", "message": "Video is private or unavailable."}
 
     title, description, date_youtube = metadata
-    prediction, error = predict_genre(model, video_id, title, description)
+    video_fields = {}
+    prediction, error = predict_genre(model, video_id, title, description, video_fields=video_fields)
 
     if prediction is None:
         if error == "video_unavailable":
@@ -1129,7 +1145,18 @@ def ingest_single_video(
 
     genre, fidelity, remarks, artist, track = prediction
 
+    # Some yt-dlp responses expose only audio. Keep the import usable if the
+    # watch page also lacks quality information, so the backfill can retry it.
+    resolution = video_fields.get("youtube_max_resolution")
+    if resolution is None:
+        try:
+            with requests.Session() as session:
+                resolution = fetch_resolution(video_id, session)
+        except (requests.RequestException, ValueError):
+            print(f"   - Could not determine YouTube quality for {video_id}.")
+
     data = {
+        "youtube_max_resolution": resolution,
         "source": source,
         "genre": genre,
         "genre_ai_fidelity": fidelity,

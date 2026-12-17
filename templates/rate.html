@@ -91,6 +91,7 @@
         <div class="info">
             <p><strong>source:</strong> <a href="{{ video.source }}" target="_blank">{{ video.source }}</a></p>
             <p><strong>video_id:</strong> {{ video.video_id }}</p>
+            <p><strong>YouTube quality:</strong> {% if video.youtube_max_resolution %}{{ video.youtube_max_resolution }}p{% else %}Unknown{% endif %}</p>
             <p><strong>date_youtube:</strong> {{ video.date_youtube }}</p>
             <p><strong>date_substack:</strong> {{ video.date_substack }}</p>
             <p><strong>date_prism:</strong> {{ video.date_prism or video.created_at }}</p>

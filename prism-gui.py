@@ -845,6 +845,24 @@ def build_rating_update(video_data: dict, user: dict, form) -> dict:
     return rating_data
 
 
+def play_filters(source, is_form):
+    """Read checkboxes from form submissions or the redirect query string."""
+    def checked(name, default="false"):
+        if is_form:
+            return name in source
+        return source.get(name, default).lower() == "true"
+
+    return {
+        "min_rating_music": source.get("min_rating_music", 3, type=int),
+        "min_rating_video": source.get("min_rating_video", 3, type=int),
+        "genre_filter": source.get("genre_filter", "All"),
+        "favorite_only": checked("favorite_only"),
+        "four_k_only": checked("four_k_only"),
+        "include_unrated": checked("include_unrated"),
+        "exclude_rejected": checked("exclude_rejected", "true"),
+    }
+
+
 def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
     """Reusable function to filter videos based on user-specific criteria."""
     try:
@@ -854,6 +872,8 @@ def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
             videos = cache.get("videos") or []
         for video_data in videos:
             if not video_data:
+                continue
+            if filters.get("four_k_only") and coerce_int(video_data.get("youtube_max_resolution"), 0) < 2160:
                 continue
             rating = extract_user_rating(video_data, user)
             rated_at = rating.get("rated_at")
@@ -1093,27 +1113,7 @@ def playing_mode():
     # Filters can come from a POST (submitting the filter form) or GET (direct link, or redirect after save)
     source = request.form if request.method == 'POST' else request.args
 
-    min_rating_music = source.get('min_rating_music', 3, type=int)
-    min_rating_video = source.get('min_rating_video', 3, type=int)
-    genre_filter = source.get('genre_filter', 'All')
-
-    if request.method == 'POST':
-        favorite_only = 'favorite_only' in source
-        include_unrated = 'include_unrated' in source
-        exclude_rejected = 'exclude_rejected' in source
-    else:
-        favorite_only = source.get('favorite_only', 'false') == 'true'
-        include_unrated = source.get('include_unrated', 'false') == 'true'
-        exclude_rejected = source.get('exclude_rejected', 'true') == 'true'
-
-    current_filters = {
-        'min_rating_music': min_rating_music,
-        'min_rating_video': min_rating_video,
-        'genre_filter': genre_filter,
-        'favorite_only': favorite_only,
-        'include_unrated': include_unrated,
-        'exclude_rejected': exclude_rejected,
-    }
+    current_filters = play_filters(source, request.method == 'POST')
 
     cache = ensure_musicvideos_cache(db)
     cached_videos = cache.get("videos") or []
@@ -1340,6 +1340,7 @@ def admin_database():
                 "video_id": data.get("video_id"),
                 "artist": serialize_value(data.get("artist")),
                 "track": serialize_value(data.get("track")),
+                "youtube_max_resolution": serialize_value(data.get("youtube_max_resolution")),
                 "date_youtube": serialize_value(data.get("date_youtube")),
                 "date_substack": serialize_value(data.get("date_substack")),
                 "date_prism": serialize_value(data.get("date_prism")),
@@ -1356,6 +1357,7 @@ def admin_database():
                 row["video_id"],
                 row["artist"],
                 row["track"],
+                row["youtube_max_resolution"] + "p" if row["youtube_max_resolution"] else "",
                 row["date_youtube"],
                 row["date_substack"],
                 row["date_prism"],
@@ -1584,6 +1586,7 @@ def skip_video():
         'min_rating_video': request.form.get('min_rating_video_hidden'),
         'genre_filter': request.form.get('genre_filter_hidden'),
         'favorite_only': request.form.get('favorite_only_hidden'),
+        'four_k_only': request.form.get('four_k_only_hidden'),
         'include_unrated': request.form.get('include_unrated_hidden'),
         'exclude_rejected': request.form.get('exclude_rejected_hidden')
     }
@@ -1644,6 +1647,7 @@ def save_play_rating(video_id):
         'min_rating_video': request.form.get('min_rating_video_hidden'),
         'genre_filter': request.form.get('genre_filter_hidden'),
         'favorite_only': request.form.get('favorite_only_hidden'),
+        'four_k_only': request.form.get('four_k_only_hidden'),
         'include_unrated': request.form.get('include_unrated_hidden'),
         'exclude_rejected': request.form.get('exclude_rejected_hidden')
     }
@@ -1683,15 +1687,8 @@ def api_youtube_info():
 def export_playlist():
     """Exports filtered videos to a YouTube playlist."""
     user = current_user()
-    filters = {
-        'min_rating_music': request.form.get('min_rating_music', 3, type=int),
-        'min_rating_video': request.form.get('min_rating_video', 3, type=int),
-        'genre_filter': request.form.get('genre_filter', 'All'),
-        'favorite_only': 'favorite_only' in request.form,
-        'include_unrated': 'include_unrated' in request.form,
-        'exclude_rejected': 'exclude_rejected' in request.form,
-    }
-    
+    filters = play_filters(request.form, True)
+
     videos, index_error = get_filtered_videos_list(db, filters, user)
     if index_error:
         return redirect(url_for('playing_mode', export_message="Error: Firestore index missing or building. Please open the page to see details.", **filters))
