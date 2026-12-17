@@ -56,14 +56,17 @@ Not needed except if you are really curious:
 
 It is strongly recommended to first setup and test the complete setup locally. Local execution triggers some authentication and authorization processes which are then needed even when running the application completely in the cloud.
 
-Python 3.10+ and `pip` is needed.
+Python 3.11+ and `pip` are needed. The dependencies support Python 3.14. The Docker image uses Python 3.12.
+
+YouTube extraction requires Node.js 22+ on `PATH` for yt-dlp to solve the player's JavaScript challenges.
 
 ```bash
 git clone <this-repo>
 cd GOODMUSIC
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
 ### Mandatory Configuration

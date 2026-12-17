@@ -160,9 +160,9 @@ def check_prerequisites():
 
     node_version_match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", node_version_text)
     node_major = int(node_version_match.group(1)) if node_version_match else 0
-    if node_major < 20:
+    if node_major < 22:
         print("\n" + "!" * 60)
-        print("❌ STARTUP ERROR: Node.js 20+ is required for yt-dlp JS challenge solving.")
+        print("❌ STARTUP ERROR: Node.js 22+ is required for yt-dlp JS challenge solving.")
         print("!" * 60)
         if node_version_text:
             print(f"Detected Node.js version: {node_version_text}")
@@ -170,9 +170,9 @@ def check_prerequisites():
             print("Node.js was not found on PATH.")
         if os.environ.get("K_SERVICE"):
             print("   You appear to be running on Google Cloud Run.")
-            print("   Ensure the container image installs Node.js 20+.")
+            print("   Ensure the container image installs Node.js 22+.")
         else:
-            print("   Install Node.js 20+ and ensure it is on PATH.")
+            print("   Install Node.js 22+ and ensure it is on PATH.")
         sys.exit(1)
 
     # If cookies.txt is provided, verify it can access an age-gated video.

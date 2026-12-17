@@ -15,6 +15,7 @@ token.pickle
 
 # Virtual Environment
 venv
+.venv/
 
 # Private documentation
 README-private.md
