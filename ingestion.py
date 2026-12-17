@@ -1,5 +1,12 @@
 import os
 import threading
+import math
+from email.utils import parsedate_to_datetime
+from functools import partial
+
+import httplib2
+from google_auth_httplib2 import AuthorizedHttp
+from googleapiclient.errors import HttpError
 import shutil
 import time
 import json
@@ -102,6 +109,57 @@ def get_gcp_secret(secret_id: str, project_id: str, version_id: str = "latest") 
         print(f"⚠️  Could not fetch secret '{secret_id}': {type(e).__name__}")
         return None
 
+def _retry_delay(headers, fallback):
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if not value:
+        return fallback
+    try:
+        seconds = int(value) if value.isdigit() else math.ceil(parsedate_to_datetime(value).timestamp() - time.time())
+        return max(fallback, seconds)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def retry_read(operation):
+    """For idempotent reads only. Do not retry permanent errors or long cooldowns."""
+    for attempt in range(3):
+        try:
+            return operation()
+        except (HttpError, requests.HTTPError, requests.Timeout, requests.ConnectionError,
+                TimeoutError, ConnectionError) as error:
+            if isinstance(error, HttpError):
+                status, headers = error.resp.status, error.resp
+            elif isinstance(error, requests.HTTPError) and error.response is not None:
+                status, headers = error.response.status_code, error.response.headers
+            else:
+                status, headers = None, {}
+            delay = _retry_delay(headers, 2 ** attempt)
+            if attempt == 2 or status not in (None, 429, 500, 502, 503, 504) or delay > 60:
+                raise
+            time.sleep(delay)
+
+
+def gemini_client(api_key):
+    # Application code retries only explicit rate rejections, never ambiguous failures.
+    options = types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(attempts=1))
+    return genai.Client(api_key=api_key, http_options=options)
+
+
+def generate_content(client, **kwargs):
+    for attempt in range(4):
+        try:
+            return client.models.generate_content(**kwargs)
+        except Exception as error:
+            if getattr(error, "code", None) != 429 or attempt == 3:
+                raise
+            headers = getattr(getattr(error, "response", None), "headers", {})
+            delay = _retry_delay(headers, 10 * 2 ** attempt)
+            if delay > 60:
+                raise
+            print(f"Gemini rate limit. Retrying in {delay}s.")
+            time.sleep(delay)
+
+
 def init_ai_model(project_id: Optional[str] = None, location: str = "europe-west4", credentials=None):
     """Initializes and returns the GenAI client using API Key (Env or Secret Manager)."""
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -119,7 +177,7 @@ def init_ai_model(project_id: Optional[str] = None, location: str = "europe-west
         return None
 
     try:
-        return genai.Client(api_key=api_key)
+        return gemini_client(api_key)
     except Exception as e:
         print(f"⚠️ GenAI Client Init Error: {type(e).__name__}")
         return None
@@ -234,7 +292,7 @@ def get_youtube_service(token_file=TOKEN_FILE):
             else:
                 creds = parse_youtube_token(Path(token_file).read_text(encoding="utf-8"))
             if not creds.valid:
-                creds.refresh(Request())
+                creds.refresh(partial(Request(), timeout=20))
                 if not creds.valid:
                     return None
                 if not cloud:
@@ -242,7 +300,8 @@ def get_youtube_service(token_file=TOKEN_FILE):
             if cloud:
                 _cloud_credentials = creds
         # The HTTP transport is per caller. Never share it across worker threads.
-        return build("youtube", "v3", credentials=creds)
+        transport = AuthorizedHttp(creds, http=httplib2.Http(timeout=30))
+        return build("youtube", "v3", http=transport, static_discovery=True)
     except Exception as exc:
         print(f"YouTube credentials unavailable ({type(exc).__name__}).")
         return None
@@ -254,7 +313,7 @@ def fetch_playlist_video_ids(yt, playlist_id: str) -> List[str]:
     seen = set()
     req = yt.playlistItems().list(playlistId=playlist_id, part="snippet,status", maxResults=50)
     while req:
-        resp = req.execute()
+        resp = retry_read(req.execute)
         for item in resp.get("items", []):
             status = item.get("status", {})
             snippet = item.get("snippet", {})
@@ -274,7 +333,7 @@ def get_video_metadata(youtube, video_id: str) -> tuple[str, str, datetime | Non
     if not youtube:
         return "", "", None
     try:
-        response = youtube.videos().list(part="snippet,status", id=video_id).execute()
+        response = retry_read(youtube.videos().list(part="snippet,status", id=video_id).execute)
         if "items" in response and len(response["items"]) > 0:
             item = response["items"][0]
             status = item.get("status", {})
@@ -537,6 +596,10 @@ def _attempt_download(
     """A single download attempt, with or without cookies. Returns (path, error_code)."""
     # Enable JS challenge solving for YouTube (requires Node + EJS remote components).
     js_runtime_opts = {
+        "socket_timeout": 20,
+        "retries": 2,
+        "fragment_retries": 2,
+        "extractor_retries": 2,
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
     }
@@ -869,27 +932,10 @@ def predict_genre(
             thinking_level="HIGH"
         )
 
-    # 3) Retry Logic
-    response = None
-    max_retries = 3
-    retry_delay = 10
-
-    for attempt in range(max_retries + 1):
-        try:
-            response = model.models.generate_content(
-                model=AI_MODEL_NAME,
-                contents=parts,
-                config=config
-            )
-            break
-        except Exception as e:
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                if attempt < max_retries:
-                    print(f"      ⚠️ Quota exceeded. Retrying in {retry_delay}s...")
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                    continue
-            return None, f"api_error: {type(e).__name__}"
+    try:
+        response = generate_content(model, model=AI_MODEL_NAME, contents=parts, config=config)
+    except Exception as error:
+        return None, f"api_error: {type(error).__name__}"
 
     try:
         text = response.text.strip()

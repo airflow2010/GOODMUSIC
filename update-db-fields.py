@@ -7,7 +7,7 @@ import google.auth
 from google.cloud import firestore
 from google.genai import types
 from pydantic import BaseModel, Field
-from ingestion import init_ai_model, init_firestore_db, AI_MODEL_NAME, update_catalog_document
+from ingestion import generate_content, init_ai_model, init_firestore_db, AI_MODEL_NAME, update_catalog_document
 
 # ====== Configuration ======
 COLLECTION_NAME = "musicvideos"
@@ -35,28 +35,11 @@ def predict_artist_track(client, video_id: str, video_title: str) -> tuple[str, 
         response_schema=ArtistTrack
     )
 
-    # Retry logic for quota issues
-    response = None
-    max_retries = 3
-    retry_delay = 10
-
-    for attempt in range(max_retries + 1):
-        try:
-            response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents="".join(prompt_parts),
-                config=config
-            )
-            break
-        except Exception as e:
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                if attempt < max_retries:
-                    print(f"      ⚠️ Quota exceeded. Retrying in {retry_delay}s...")
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                    continue
-            print(f"      ⚠️ AI Error: {e}")
-            return "", ""
+    try:
+        response = generate_content(client, model=MODEL_NAME, contents="".join(prompt_parts), config=config)
+    except Exception as error:
+        print(f"AI error ({type(error).__name__})")
+        return "", ""
 
     try:
         cleaned_text = response.text.strip()

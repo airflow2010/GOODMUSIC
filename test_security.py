@@ -241,7 +241,7 @@ class CredentialTests(unittest.TestCase):
         ingestion.save_youtube_token(self.creds, self.path)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         ingestion.get_youtube_service(self.path)
-        self.assertEqual(self.build.call_args.kwargs["credentials"].token, "access")
+        self.assertEqual(self.build.call_args.kwargs["http"].credentials.token, "access")
         self.refresh.assert_not_called()
         self.creds.token = "new"
         with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
@@ -294,3 +294,77 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual(json.loads(self.path.read_text())["refresh_token"], "refresh")
         self.secret.assert_not_called()
+
+
+class NetworkTests(GuiTests):
+    @patch("ingestion.time.sleep")
+    def test_reads_back_off_on_timeout_and_retry_after(self, sleep):
+        import requests
+        response = Mock(status_code=503, headers={"Retry-After": "9"})
+        operation = Mock(side_effect=[requests.Timeout(), requests.HTTPError(response=response), "ok"])
+        self.assertEqual(ingestion.retry_read(operation), "ok")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 9])
+        for status, delay in [(403, "1"), (429, "120")]:
+            response.status_code = status
+            response.headers["Retry-After"] = delay
+            operation = Mock(side_effect=requests.HTTPError(response=response))
+            with self.assertRaises(requests.HTTPError):
+                ingestion.retry_read(operation)
+            operation.assert_called_once()
+
+    @patch("ingestion.time.sleep")
+    def test_generation_only_retries_explicit_quota_rejection(self, sleep):
+        model = Mock()
+        quota = RuntimeError()
+        quota.code = 429
+        quota.response = Mock(headers={"Retry-After": "20"})
+        model.models.generate_content.side_effect = [quota, "ok"]
+        self.assertEqual(ingestion.generate_content(model, contents="test"), "ok")
+        sleep.assert_called_once_with(20)
+        model.models.generate_content.reset_mock()
+        model.models.generate_content.side_effect = TimeoutError("429")
+        with self.assertRaises(TimeoutError):
+            ingestion.generate_content(model)
+        model.models.generate_content.assert_called_once()
+
+    def test_disconnect_reaps_only_new_scraper(self):
+        import subprocess
+        import sys
+        children = []
+        popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            children.append(popen(*args, **kwargs))
+            return children[-1]
+
+        script = "import time; print('[1/2] Processing test', flush=True); time.sleep(20)"
+        with patch.object(self.gui.subprocess, "Popen", side_effect=start):
+            stream = self.gui.scraper_progress([sys.executable, "-c", script])
+            try:
+                self.assertEqual(next(stream), "Processing post 1 of 2\n")
+            finally:
+                stream.close()
+            self.assertIsNotNone(children[0].returncode)
+            self.assertTrue(children[0].stdout.closed)
+
+    def test_scraper_hides_raw_output(self):
+        import sys
+        lines = list(self.gui.scraper_progress([sys.executable, "-c", "print('private')"]))
+        self.assertEqual(lines, ["Import completed.\n"])
+
+    def test_ambiguous_playlist_insert_is_not_replayed(self):
+        client = self.gui.app.test_client()
+        with client.session_transaction() as state:
+            state["_csrf_token"] = "token"
+        with patch.object(self.gui, "resolve_request_user", return_value={"id": "test", "role": "admin"}), \
+                patch.object(self.gui, "touch_user_activity"), \
+                patch.object(self.gui, "get_filtered_videos_list", return_value=([{"video_id": "id"}], None)), \
+                patch.object(self.gui, "ingestion_get_youtube_service") as service:
+            items = service.return_value.playlistItems.return_value
+            items.list.return_value.execute.return_value = {"items": []}
+            items.list_next.return_value = None
+            items.insert.return_value.execute.side_effect = TimeoutError("private")
+            response = client.post("/export_playlist", data={"csrf_token": "token", "playlist_id": "PLabc"})
+            self.assertIn("Stopped", response.location)
+            self.assertNotIn("private", response.location)
+            items.insert.return_value.execute.assert_called_once()

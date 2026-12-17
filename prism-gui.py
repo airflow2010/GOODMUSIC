@@ -5,6 +5,8 @@ import base64
 import secrets
 import sys
 import subprocess
+import select
+import signal
 import random
 import time
 import threading
@@ -24,7 +26,7 @@ from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
 import re
 from ingestion import (
-    fetch_playlist_video_ids,
+    fetch_playlist_video_ids, retry_read,
     get_youtube_service as ingestion_get_youtube_service,
     ingest_single_video,
     init_ai_model,
@@ -619,7 +621,7 @@ if ADMIN_USER and GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
         client_id=GOOGLE_CLIENT_ID,
         client_secret=GOOGLE_CLIENT_SECRET,
         server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
-        client_kwargs={'scope': 'openid email'}
+        client_kwargs={'scope': 'openid email', 'default_timeout': 20}
     )
 GOOGLE_AUTH_ENABLED = bool(google)
 
@@ -1648,14 +1650,14 @@ def api_youtube_info():
     
     try:
         # Get Channel Info
-        channels_response = yt.channels().list(mine=True, part="snippet").execute()
+        channels_response = retry_read(yt.channels().list(mine=True, part="snippet").execute)
         channel_title = channels_response["items"][0]["snippet"]["title"] if channels_response["items"] else "Unknown"
 
         # Get Playlists
         playlists = []
         request_pl = yt.playlists().list(mine=True, part="snippet,id", maxResults=50)
         while request_pl:
-            response = request_pl.execute()
+            response = retry_read(request_pl.execute)
             for item in response.get("items", []):
                 playlists.append({"id": item["id"], "title": item["snippet"]["title"]})
             request_pl = yt.playlists().list_next(request_pl, response)
@@ -1707,7 +1709,7 @@ def export_playlist():
         if not new_playlist_name:
             req = yt.playlistItems().list(playlistId=target_playlist_id, part="snippet", maxResults=50)
             while req:
-                resp = req.execute()
+                resp = retry_read(req.execute)
                 for item in resp.get("items", []):
                     existing_ids.add(item["snippet"]["resourceId"]["videoId"])
                 req = yt.playlistItems().list_next(req, resp)
@@ -1860,6 +1862,52 @@ def import_video():
 
     return stream_import(generate)
 
+
+def scraper_progress(cmd, *, idle_timeout=600):
+    """Own only the process group started for this request, including its media tools."""
+    process = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    try:
+        last_output = last_event = time.monotonic()
+        pending = b""
+        while True:
+            # Heartbeats let the server notice a disconnected browser even during quiet phases.
+            ready, _, _ = select.select([process.stdout], [], [], 10)
+            now = time.monotonic()
+            if now - last_output >= idle_timeout:
+                raise TimeoutError("Scraper idle timeout")
+            if now - last_event >= 10:
+                yield "Import running...\n"
+                last_event = now
+            if ready:
+                chunk = os.read(process.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                last_output = now
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()[:256]
+                for line in lines:
+                    match = re.match(rb"^\[(\d+)/(\d+)\] Processing ", line)
+                    if match:
+                        yield f"Processing post {int(match[1])} of {int(match[2])}\n"
+                        last_event = now
+        code = process.wait(timeout=5)
+        yield "Import failed.\n" if code else "Import completed.\n"
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
 @app.route("/admin/run-scraper", methods=["POST"])
 @requires_auth
 @requires_admin
@@ -1875,45 +1923,15 @@ def run_scraper():
     substack_url = validate_import("substack", request.form.get("substack_url", "https://goodmusic.substack.com/archive"))
 
     def generate():
-        # Construct the command. 
-        # sys.executable ensures we use the same Python interpreter (virtualenv) as the web app.
-        # -u forces unbuffered binary stdout/stderr, allowing real-time streaming.
         cmd = [
-            sys.executable, '-u', 'scrape_to_firestore.py',
-            '--project', db.project,
-            '--limit-substack-posts', limit_posts,
-            '--limit-new-db-entries', limit_entries,
-            '--substack', substack_url
+            sys.executable, "-u", "scrape_to_firestore.py",
+            "--project", db.project,
+            "--limit-substack-posts", limit_posts,
+            "--limit-new-db-entries", limit_entries,
+            "--substack", substack_url,
         ]
-        
         yield "Starting archive import.\n"
-        
-        try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, # Merge stderr into stdout
-                text=True,
-                bufsize=1 # Line buffered
-            )
-            
-            # Read output line by line and yield to the browser
-            for line in iter(process.stdout.readline, ''):
-                # Stream progress counters only. Child diagnostics may include sensitive URLs.
-                progress = re.match(r"^\[(\d+)/(\d+)\] Processing ", line)
-                if progress:
-                    yield f"Processing post {progress[1]} of {progress[2]}\n"
-                
-            process.stdout.close()
-            return_code = process.wait()
-            
-            if return_code != 0:
-                yield f"\n❌ Script exited with error code {return_code}"
-            else:
-                yield "\n✅ Script finished successfully."
-                
-        except Exception as e:
-            yield "\n❌ Scraper failed.\n"
+        yield from scraper_progress(cmd)
 
     return stream_import(generate)
 

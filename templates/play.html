@@ -312,6 +312,7 @@
                     const response = await fetch(ratingForm.action, {
                         method: 'POST',
                         headers: {Accept: 'application/json'},
+                        signal: AbortSignal.timeout(30000),
                         redirect: 'error',
                         body: data
                     });
@@ -417,7 +418,9 @@
             return ytAccessToken;
         }
         return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('YouTube authorization timed out.')), 120000);
             ytTokenClient.callback = (resp) => {
+                clearTimeout(timer);
                 if (resp && resp.access_token) {
                     ytAccessToken = resp.access_token;
                     ytTokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
@@ -439,6 +442,7 @@
         });
         const options = {
             method: method,
+            signal: AbortSignal.timeout(30000),
             headers: {
                 'Authorization': `Bearer ${ytAccessToken}`,
                 'Accept': 'application/json'
@@ -460,7 +464,9 @@
         }
         if (!resp.ok) {
             const message = data && data.error && data.error.message ? data.error.message : text || `HTTP ${resp.status}`;
-            throw new Error(message);
+            const error = new Error(message);
+            error.status = resp.status;
+            throw error;
         }
         return data;
     }
@@ -622,6 +628,9 @@
                         added += 1;
                         existingIds.add(vid);
                     } catch (err) {
+                        if (!err.status || err.status === 401 || err.status === 403 || err.status === 429 || err.status >= 500) {
+                            throw err;
+                        }
                         failed += 1;
                     }
                 }

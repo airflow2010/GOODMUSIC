@@ -25,7 +25,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from ingestion import (
-    get_youtube_service,
+    generate_content, retry_read, get_youtube_service,
     ingest_video_batch,
     parse_datetime,
     init_ai_model,
@@ -243,6 +243,10 @@ def extract_from_html_text(html_text: str) -> Tuple[str, List[str]]:
 
 # ====== Substack Fetching (Reused) ======
 def publication_get(session, url, **kwargs):
+    return retry_read(lambda: _publication_get(session, url, **kwargs))
+
+
+def _publication_get(session, url, **kwargs):
     url = publication_url(url)
     try:
         addresses = socket.getaddrinfo(urlparse(url).hostname, 443, type=socket.SOCK_STREAM)
@@ -547,28 +551,11 @@ def _extract_mentions_with_gemini(
             f"{limit_note}\n\nTEXT:\n{chunk}"
         )
 
-        response = None
-        max_retries = 3
-        retry_delay = 10
-        for attempt in range(max_retries + 1):
-            try:
-                response = model.models.generate_content(
-                    model=AI_MODEL_NAME,
-                    contents=prompt,
-                    config=config
-                )
-                break
-            except Exception as e:
-                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    if attempt < max_retries:
-                        if debug:
-                            print(f"   ⚠️ Gemini quota exceeded. Retrying in {retry_delay}s...")
-                        time.sleep(retry_delay)
-                        retry_delay *= 2
-                        continue
-                print(f"   ⚠️ Gemini error on chunk {idx}: {e}")
-                response = None
-                break
+        try:
+            response = generate_content(model, model=AI_MODEL_NAME, contents=prompt, config=config)
+        except Exception as error:
+            print(f"Gemini error on chunk {idx} ({type(error).__name__})")
+            continue
 
         if not response:
             continue
@@ -605,13 +592,13 @@ def _dedupe_mentions(mentions: List[MusicMention]) -> List[MusicMention]:
     return list(deduped.values())
 
 def _search_youtube(youtube, query: str, max_results: int) -> List[dict]:
-    response = youtube.search().list(
+    response = retry_read(youtube.search().list(
         part="snippet",
         q=query,
         type="video",
         maxResults=max_results,
         videoCategoryId="10"
-    ).execute()
+    ).execute)
     items = []
     for item in response.get("items", []):
         vid = (item.get("id") or {}).get("videoId")

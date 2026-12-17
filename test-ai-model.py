@@ -12,7 +12,7 @@ from google.genai import types
 # --- PYDANTIC (For Structured Outputs) ---
 from pydantic import BaseModel, Field
 
-from ingestion import download_audio_for_analysis, get_gcp_secret, get_video_metadata, get_youtube_service
+from ingestion import generate_content, gemini_client, download_audio_for_analysis, get_gcp_secret, get_video_metadata, get_youtube_service
 
 AI_MODELS = [
     "gemini-3.5-flash",
@@ -93,27 +93,10 @@ def predict_genre(client: genai.Client, model_name: str, video_id: Optional[str]
             thinking_level="HIGH"
         )
 
-    response = None
-    max_retries = 3
-    retry_delay = 10
-
-    for attempt in range(max_retries + 1):
-        try:
-            # 3. Generate Content
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config
-            )
-            break
-        except Exception as e:
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                if attempt < max_retries:
-                    print(f"      ⚠️ Quota exceeded. Retrying in {retry_delay}s...")
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                    continue
-            return "Unknown", 0, f"API Error: {str(e)}", "", ""
+    try:
+        response = generate_content(client, model=model_name, contents=contents, config=config)
+    except Exception as error:
+        return "Unknown", 0, f"API Error: {type(error).__name__}", "", ""
 
     try:
         # 4. Extract "Thoughts" (Gemini 3 specific)
@@ -270,7 +253,7 @@ def main():
 
     # Init GenAI Client with API Key
     try:
-        client = genai.Client(api_key=api_key)
+        client = gemini_client(api_key)
         print("✅ GenAI Client initialized successfully (AI Studio Mode).")
     except Exception as e:
         print(f"❌ Client Init Error: {e}")
