@@ -224,10 +224,32 @@ class ErrorTests(GuiTests):
     def test_stream_hides_diagnostics(self):
         with patch.object(self.gui, "imports_restricted", return_value=False), \
                 patch.object(self.gui, "ingestion_get_youtube_service"), patch.object(self.gui, "init_ai_model"), \
-                patch.object(self.gui, "ingest_single_video", side_effect=RuntimeError("sensitive")):
+                patch.object(ingestion, "ingest_single_video", side_effect=RuntimeError("sensitive")):
             response = self.client.post("/admin/import-video", data={"video_ids": "12345678901", "csrf_token": "token"})
             self.assertIn("interrupted", response.text)
             self.assertNotIn("sensitive", response.text)
+
+    def test_both_web_imports_limit_input_and_publish_only_new_videos(self):
+        for path, data in [
+            ("video", {"video_ids": "12345678901,23456789012"}),
+            ("playlist", {"playlist_id": "PLabc", "limit": "2"}),
+        ]:
+            with (
+                self.subTest(path=path),
+                patch.object(self.gui, "imports_restricted", return_value=False),
+                patch.object(self.gui, "ingestion_get_youtube_service"),
+                patch.object(self.gui, "init_ai_model") as model,
+                patch.object(self.gui, "fetch_playlist_video_ids", return_value=["12345678901", "23456789012", "other"]),
+                patch.object(ingestion, "ingest_single_video", side_effect=[
+                    {"status": "exists"}, {"status": "added", "data": {"genre": "Pop"}, "version": 9}
+                ]) as ingest,
+                patch.object(self.gui.catalog_cache, "apply_catalog_change") as apply,
+            ):
+                response = self.client.post(f"/admin/import-{path}", data=dict(data, csrf_token="token"))
+                self.assertIn("1 added, 1 existing, 0 unavailable, 0 errors.", response.text)
+                self.assertEqual(ingest.call_count, 2)
+                model.assert_called_once()
+                apply.assert_called_once_with("23456789012", 9, new_video={"genre": "Pop"})
 
     def test_index_diagnostics_remain_admin_only(self):
         error = RuntimeError("requires an index https://console.firebase.google.com/project/secret")

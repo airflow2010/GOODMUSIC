@@ -36,7 +36,7 @@ from import_validation import parse_video_ids, publication_url, youtube_id
 from ingestion import (
     COLLECTION_NAME, fetch_playlist_video_ids, retry_read,
     get_youtube_service as ingestion_get_youtube_service,
-    ingest_single_video,
+    iter_video_imports, new_import_summary,
     init_ai_model,
     init_firestore_db,
     AI_MODEL_NAME,
@@ -1211,6 +1211,26 @@ def export_playlist():
         
     return redirect(url_for('playing_mode', export_message=msg, **filters))
 
+def stream_video_imports(yt, ids, source, model):
+    """Stream safe progress messages and publish only successful writes to the cache."""
+    summary = new_import_summary()
+    for idx, vid, result in iter_video_imports(db, yt, ids, source, model, AI_MODEL_NAME, summary):
+        status = result.get("status")
+        if status == "added":
+            catalog_cache.apply_catalog_change(vid, result["version"], new_video=result["data"])
+            message = f"✅ Added {vid} {result.get('title') or ''}"
+        elif status == "exists":
+            message = f"↩️  Already in DB {vid}"
+        elif status == "unavailable":
+            message = f"⚠️  Unavailable/private {vid}"
+        else:
+            message = f"❌ Import failed for {vid}"
+        yield f"[{idx}/{len(ids)}] {message}\n"
+
+    yield ("\nSummary: {added} added, {exists} existing, {unavailable} unavailable, "
+           "{errors} errors.\n").format(**summary)
+
+
 @app.route("/admin/import-playlist", methods=["POST"])
 @login.requires_auth
 @requires_admin
@@ -1249,34 +1269,8 @@ def import_playlist():
         total = len(ids)
         yield f"✅ Found {total} unique videos. Starting import...\n"
 
-        added = exists = unavailable = errors = 0
         source = f"https://www.youtube.com/playlist?list={playlist_id}"
-        for idx, vid in enumerate(ids, start=1):
-            result = ingest_single_video(
-                db,
-                yt,
-                vid,
-                source=source,
-                model=model,
-                model_name=AI_MODEL_NAME,
-            )
-            status = result.get("status")
-            title = result.get("title") or ""
-            if status == "added":
-                added += 1
-                catalog_cache.apply_catalog_change(vid, result["version"], new_video=result["data"])
-                yield f"[{idx}/{total}] ✅ Added {vid} {title}\n"
-            elif status == "exists":
-                exists += 1
-                yield f"[{idx}/{total}] ↩️  Already in DB {vid}\n"
-            elif status == "unavailable":
-                unavailable += 1
-                yield f"[{idx}/{total}] ⚠️  Unavailable/private {vid}\n"
-            else:
-                errors += 1
-                yield f"[{idx}/{total}] ❌ Import failed for {vid}\n"
-
-        yield f"\nSummary: {added} added, {exists} existing, {unavailable} unavailable, {errors} errors.\n"
+        yield from stream_video_imports(yt, ids, source, model)
 
     return stream_import(generate)
 
@@ -1298,38 +1292,7 @@ def import_video():
 
         total = len(ids)
         yield f"✅ Received {total} video ID(s). Starting import...\n"
-        source = "manual-import"
-        added = exists = unavailable = errors = 0
-        
-        # Initialize AI model for consistency
-        model = init_ai_model(db.project)
-
-        for idx, vid in enumerate(ids, start=1):
-            result = ingest_single_video(
-                db,
-                yt,
-                vid,
-                source=source,
-                model=model,
-                model_name=AI_MODEL_NAME,
-            )
-            status = result.get("status")
-            title = result.get("title") or ""
-            if status == "added":
-                added += 1
-                catalog_cache.apply_catalog_change(vid, result["version"], new_video=result["data"])
-                yield f"[{idx}/{total}] ✅ Added {vid} {title}\n"
-            elif status == "exists":
-                exists += 1
-                yield f"[{idx}/{total}] ↩️  Already in DB {vid}\n"
-            elif status == "unavailable":
-                unavailable += 1
-                yield f"[{idx}/{total}] ⚠️  Unavailable/private {vid}\n"
-            else:
-                errors += 1
-                yield f"[{idx}/{total}] ❌ Import failed for {vid}\n"
-
-        yield f"\nSummary: {added} added, {exists} existing, {unavailable} unavailable, {errors} errors.\n"
+        yield from stream_video_imports(yt, ids, "manual-import", init_ai_model(db.project))
 
     return stream_import(generate)
 

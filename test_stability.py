@@ -337,6 +337,32 @@ class ImportTests(unittest.TestCase):
         result = self.ingest(self.db, None, "video", "test")
         self.assertEqual(result["status"], "error")
 
+    def test_audio_abort_uses_code_instead_of_message(self):
+        self.predict.return_value = None, "audio_download_failed"
+        result = self.ingest(self.db, None, "video", "test")
+        self.assertEqual(result["error_code"], "audio_download_failed")
+        result["message"] = "changed"
+        with patch.object(ingestion, "ingest_single_video", return_value=result) as ingest:
+            summary = ingestion.ingest_video_batch(self.db, None, "abcd", "test")
+            self.assertTrue(summary["aborted"])
+            self.assertEqual(ingest.call_count, 3)
+            self.assertEqual(summary["errors"], 3)
+
+    def test_batch_prompt_pacing_and_new_entry_limit(self):
+        prompt = Mock(side_effect=[True, False])
+        fail = {"status": "error", "error_code": "audio_download_failed"}
+        with patch.object(ingestion, "ingest_single_video", side_effect=[
+            fail, {"status": "exists"}, {"status": "added"}, fail, fail,
+        ]), patch.object(ingestion.time, "sleep") as sleep:
+            summary = ingestion.ingest_video_batch(self.db, None, iter("abcd"), "test", max_new_entries=1,
+                                                   sleep_between=1, audio_failure_continue_prompt=prompt)
+            self.assertEqual(summary, {"added": 1, "errors": 1, "exists": 1, "unavailable": 0, "aborted": False})
+            self.assertEqual(sleep.call_count, 2)
+            prompt.assert_called_once_with("a")
+            summary = ingestion.ingest_video_batch(self.db, None, "ef", "test", audio_failure_continue_prompt=prompt)
+            self.assertTrue(summary["aborted"])
+            self.assertEqual(summary["errors"], 1)
+
 
 class AudioTests(unittest.TestCase):
     def setUp(self):

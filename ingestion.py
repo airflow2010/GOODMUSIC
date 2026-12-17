@@ -984,14 +984,14 @@ def ingest_single_video(
     try:
         doc = doc_ref.get()
     except Exception as e:
-        return {"status": "error", "message": f"Firestore error: {type(e).__name__}"}
+        return {"status": "error", "error_code": "firestore_read", "message": f"Firestore error: {type(e).__name__}"}
 
     if doc.exists:
         return {"status": "exists", "message": "Already in database."}
 
     metadata = get_video_metadata(youtube, video_id)
     if metadata is None:
-        return {"status": "unavailable", "message": "Video is private or unavailable."}
+        return {"status": "unavailable", "error_code": "video_unavailable", "message": "Video is private or unavailable."}
 
     title, description, date_youtube = metadata
     video_fields = {}
@@ -1001,11 +1001,13 @@ def ingest_single_video(
         if error == "video_unavailable":
             return {
                 "status": "unavailable",
+                "error_code": error,
                 "message": "Video is not available for audio download or streaming.",
             }
         if error == "audio_download_failed":
             return {
                 "status": "error",
+                "error_code": error,
                 "message": (
                     "Audio download failed after trying multiple format fallbacks. "
                     "Likely causes: YouTube request restrictions (SABR/PO token), IP/network blocking, or stale cookies. "
@@ -1015,6 +1017,7 @@ def ingest_single_video(
         if error == "progressive_fallback_too_large":
             return {
                 "status": "error",
+                "error_code": error,
                 "message": (
                     "Audio-only formats could not be downloaded, and the remaining progressive fallback "
                     f"formats exceed the configured size limit of {DOWNLOAD_LAST_RESORT_FILESIZE_MB} MB. "
@@ -1025,13 +1028,15 @@ def ingest_single_video(
         if error == "auth_hls_only_formats":
             return {
                 "status": "error",
+                "error_code": error,
                 "message": (
                     "Authenticated extraction exposed only HLS fallback formats for this non-live video, "
                     "which currently leads to empty downloads in this environment. "
                     "Try refreshing cookies.txt and checking yt-dlp JS challenge solving/EJS support."
                 ),
             }
-        return {"status": "error", "message": f"AI analysis failed: {error}"}
+        return {"status": "error", "error_code": (error or "analysis_failed").split(":")[0],
+                "message": f"AI analysis failed: {error}"}
 
     genre, fidelity, remarks, artist, track = prediction
 
@@ -1078,7 +1083,30 @@ def ingest_single_video(
         # A concurrent importer finished while we were downloading or analyzing.
         return {"status": "exists", "message": "Already in database."}
     except Exception as e:
-        return {"status": "error", "message": f"Write failed: {type(e).__name__}"}
+        return {"status": "error", "error_code": "firestore_write", "message": f"Write failed: {type(e).__name__}"}
+
+
+def new_import_summary() -> dict:
+    return {"added": 0, "exists": 0, "unavailable": 0, "errors": 0, "aborted": False}
+
+
+def iter_video_imports(
+    db, youtube, video_ids, source, model, model_name, summary, *,
+    extra_fields=None, max_new_entries=0, progress_logger=None,
+):
+    """Count completed imports. The caller controls pacing, cancellation and cache updates."""
+    for index, video_id in enumerate(video_ids, start=1):
+        if max_new_entries and summary["added"] >= max_new_entries:
+            break
+        if progress_logger:
+            progress_logger(f"[{index}/{len(video_ids)}] Processing {video_id}")
+        result = ingest_single_video(
+            db, youtube, video_id, source=source, model=model,
+            model_name=model_name, extra_fields=extra_fields,
+        )
+        status = result.get("status")
+        summary[status if status in ("added", "exists", "unavailable") else "errors"] += 1
+        yield index, video_id, result
 
 
 def ingest_video_batch(
@@ -1095,47 +1123,30 @@ def ingest_video_batch(
     audio_failure_continue_prompt: Optional[Callable[[str], bool]] = None,
 ):
     """Batch-ingest a list of video IDs; returns summary counts."""
-    summary = {"added": 0, "exists": 0, "unavailable": 0, "errors": 0, "aborted": False}
-    ids_list = list(video_ids)
-    total = len(ids_list)
+    summary = new_import_summary()
     consecutive_audio_failures = 0
 
     def log(msg: str):
         if progress_logger:
             progress_logger(msg)
 
-    for idx, vid in enumerate(ids_list, start=1):
-        if max_new_entries and summary["added"] >= max_new_entries:
-            break
-
-        log(f"[{idx}/{total}] Processing {vid}")
-        result = ingest_single_video(
-            db,
-            youtube,
-            vid,
-            source=source,
-            model=model,
-            model_name=model_name,
-            extra_fields=extra_fields,
-        )
-
+    for _, vid, result in iter_video_imports(
+        db, youtube, list(video_ids), source, model, model_name, summary,
+        extra_fields=extra_fields, max_new_entries=max_new_entries, progress_logger=progress_logger,
+    ):
         status = result.get("status")
         if status == "added":
-            summary["added"] += 1
             log(f"   ✅ Added {vid} ({result.get('title', '')})")
             consecutive_audio_failures = 0
         elif status == "exists":
-            summary["exists"] += 1
             log(f"   ↩️  Skipped existing {vid}")
         elif status == "unavailable":
-            summary["unavailable"] += 1
             log(f"   ⚠️  Unavailable/private {vid}")
         else:
-            summary["errors"] += 1
             msg = result.get("message", "")
             log(f"   ❌ Error {vid}: {msg}")
 
-            if "Audio download failed" in msg:
+            if result.get("error_code") == "audio_download_failed":
                 consecutive_audio_failures += 1
                 if audio_failure_continue_prompt:
                     if audio_failure_continue_prompt(vid):
