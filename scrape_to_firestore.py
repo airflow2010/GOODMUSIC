@@ -34,6 +34,7 @@ from ingestion import (
 # ====== Configuration ======
 YOUTUBE_ID_RE = r"[A-Za-z0-9_-]{11}"
 DEFAULT_SUBSTACK_URL = "https://goodmusic.substack.com/archive"
+SUBSTACK_ARCHIVE_MAX_PAGE_SIZE = 25
 DEFAULT_SCROLL_PAUSE_SECONDS = 1.0
 DEFAULT_MATCH_THRESHOLD = 0.70
 DEFAULT_MAX_SEARCH_RESULTS = 5
@@ -238,71 +239,78 @@ def extract_from_html_text(html_text: str) -> Tuple[str, List[str]]:
     return title, video_ids
 
 # ====== Substack Fetching (Reused) ======
-def fetch_substack_posts_json(archive_url: str, limit_per_page: int = 50, max_pages: int = 1000) -> list[dict]:
+def fetch_substack_posts_json(
+    archive_url: str, limit_per_page: int = 20, max_pages: int = 1000, *, max_posts: int = 0
+) -> list[dict]:
     root = archive_url.split("/archive")[0]
     posts = []
     seen_urls = set()
-    offset = 0
-    session = requests.Session()
-    pages = 0
-    cumulative = 0
+    seen_cursors = set()
+    page_size = min(limit_per_page, SUBSTACK_ARCHIVE_MAX_PAGE_SIZE)
+    if max_posts > 0:
+        page_size = min(page_size, max_posts)
+    params = {"sort": "new", "limit": page_size}
 
-    while True:
-        if pages >= max_pages:
-            print(f"⚠️ Stopping: max_pages ({max_pages}) reached.")
-            break
+    with requests.Session() as session:
+        for page in range(1, max_pages + 1):
+            if page > 1:
+                time.sleep(0.2)
+            response = session.get(f"{root}/api/v1/archive", params=params, timeout=20)
+            response.raise_for_status()
+            data = response.json()
 
-        params = {"sort": "new", "search": "", "offset": offset, "limit": limit_per_page}
-        try:
-            r = session.get(f"{root}/api/v1/archive", params=params, timeout=20)
-            r.raise_for_status()
-        except Exception as e:
-            print(f"❌ HTTP Error fetching archive: {e}")
-            break
+            cursor = None
+            if isinstance(data, list):
+                items = data
+                legacy_pagination = True
+            elif isinstance(data, dict):
+                items = data.get("posts", data.get("items"))
+                cursor = data.get("nextCursor")
+                legacy_pagination = "posts" not in data and "nextCursor" not in data
+            else:
+                raise ValueError("Unexpected Substack archive response.")
+            if not isinstance(items, list):
+                raise ValueError("Substack archive response is missing a post list.")
 
-        data = r.json()
-        if isinstance(data, dict):
-            items = data.get("posts", []) or data.get("items", [])
-        elif isinstance(data, list):
-            items = data
+            new_count = 0
+            for it in items:
+                url = it.get("canonical_url") or (f"{root}/p/{it['slug']}" if it.get("slug") else it.get("url"))
+                if not url:
+                    continue
+                if url.endswith("/comments"):
+                    url = url[:-9]
+                if url in seen_urls:
+                    continue
+                title = htmllib.unescape((it.get("title") or it.get("headline") or "Neue Playlist").strip())
+                published_at = (
+                    it.get("post_date")
+                    or it.get("published_at")
+                    or it.get("created_at")
+                    or it.get("date")
+                )
+                posts.append({"url": url, "title": title, "published_at": published_at})
+                seen_urls.add(url)
+                new_count += 1
+                if max_posts > 0 and len(posts) >= max_posts:
+                    break
+
+            print(f"📥 Page {page}: {len(items)} items (new: {new_count}) — cumulative: {len(posts)}")
+            if max_posts > 0 and len(posts) >= max_posts:
+                break
+
+            if legacy_pagination:
+                if not new_count:
+                    break
+                params["offset"] = params.get("offset", 0) + len(items)
+            else:
+                if cursor is None or cursor == "":
+                    break
+                if not isinstance(cursor, str) or cursor in seen_cursors:
+                    raise ValueError("Substack archive returned an invalid or repeated cursor.")
+                seen_cursors.add(cursor)
+                params["cursor"] = cursor
         else:
-            items = []
-
-        n = len(items)
-        if n == 0:
-            print(f"⚠️ No items at offset={offset} → End.")
-            break
-
-        new_count = 0
-        for it in items:
-            url = it.get("canonical_url") or (f"{root}/p/{it['slug']}" if it.get("slug") else it.get("url"))
-            if not url:
-                continue
-            if url.endswith("/comments"):
-                url = url[:-9]
-            if url in seen_urls:
-                continue
-            title = htmllib.unescape((it.get("title") or it.get("headline") or "Neue Playlist").strip())
-            published_at = (
-                it.get("post_date")
-                or it.get("published_at")
-                or it.get("created_at")
-                or it.get("date")
-            )
-            posts.append({"url": url, "title": title, "published_at": published_at})
-            seen_urls.add(url)
-            new_count += 1
-
-        cumulative += new_count
-        pages += 1
-        print(f"📥 Offset {offset}: {n} Items (new: {new_count}) — cumulative: {cumulative}")
-        
-        if new_count == 0:
-            print("⚠️ No new items in this page (all duplicates) → Stop.")
-            break
-
-        offset += n
-        time.sleep(0.2)
+            print(f"⚠️ Stopping: max_pages ({max_pages}) reached.")
 
     print(f"\n✅ Total unique posts: {len(posts)}")
     return posts
@@ -824,10 +832,11 @@ def _fetch_rendered_html(url: str, max_scrolls: int, scroll_pause: float, debug:
 def run_substack_import(args, db, model, youtube) -> None:
     substack_url = args.substack or DEFAULT_SUBSTACK_URL
     print(f"📥 Fetching posts from {substack_url}...")
-    posts = fetch_substack_posts_json(substack_url, limit_per_page=20)
-
-    if args.limit_substack_posts > 0:
-        posts = posts[:args.limit_substack_posts]
+    try:
+        posts = fetch_substack_posts_json(substack_url, max_posts=args.limit_substack_posts)
+    except (requests.RequestException, ValueError) as e:
+        print(f"❌ Error fetching Substack archive: {e}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"🔄 Processing {len(posts)} posts...")
     total_new_entries = 0
