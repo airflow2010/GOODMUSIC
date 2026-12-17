@@ -38,7 +38,6 @@ def ensure_admin_user(db, user_id: str, auth_provider: str, *, dry_run: bool) ->
             print(f"[dry-run] update admin {user_id}: {list(changes)}")
         else:
             doc_ref.set(changes, merge=True)
-            bump_db_version(db)
     return rating_key
 
 

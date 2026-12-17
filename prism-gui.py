@@ -447,9 +447,10 @@ def ensure_user_record(
         update["email"] = email
     if not doc.exists:
         update["created_at"] = firestore.SERVER_TIMESTAMP
-    doc_ref.set(update, merge=True)
-    set_cache_version(bump_db_version(db))
-    data.update(update)
+    changes = {key: value for key, value in update.items() if data.get(key) != value}
+    if changes:
+        doc_ref.set(changes, merge=True)
+        data.update(changes)
     return data
 
 
@@ -459,7 +460,6 @@ def build_user_context(user_id: str, auth_provider: str, user_doc: Optional[dict
     rating_key = (user_doc or {}).get("rating_key") or rating_key_for_user_id(user_id)
     if user_doc is not None and not user_doc.get("rating_key") and db:
         db.collection(USERS_COLLECTION).document(user_id).set({"rating_key": rating_key}, merge=True)
-        set_cache_version(bump_db_version(db))
     role = (user_doc or {}).get("role") or default_role
     return {"id": user_id, "role": role, "auth_provider": auth_provider, "rating_key": rating_key}
 
@@ -564,7 +564,6 @@ def touch_user_activity(user: dict) -> None:
             {"last_seen_at": firestore.SERVER_TIMESTAMP},
             merge=True,
         )
-        set_cache_version(bump_db_version(db))
         session[session_key] = now.isoformat()
     except Exception as e:
         print(f"⚠️  Failed to update user activity: {e}")
@@ -1451,7 +1450,6 @@ def request_import():
     }
     try:
         db.collection(IMPORT_REQUESTS_COLLECTION).add(data)
-        set_cache_version(bump_db_version(db))
     except Exception as e:
         return f"An error occurred: {e}", 500
 
@@ -1478,7 +1476,6 @@ def update_import_request(request_id):
             "processed_by": user.get("id"),
             "processed_at": firestore.SERVER_TIMESTAMP,
         })
-        set_cache_version(bump_db_version(db))
     except Exception as e:
         return f"An error occurred: {e}", 500
 
