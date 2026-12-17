@@ -178,3 +178,41 @@ class InputTests(GuiTests):
             video.return_value = None
             self.assertEqual(self.post("/save_rating/id").status_code, 404)
         self.db.batch.assert_not_called()
+
+
+class ErrorTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.client = self.gui.app.test_client()
+        self.user = self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={
+            "id": "test", "role": "admin", "rating_key": "test"}))
+        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        with self.client.session_transaction() as state:
+            state["_csrf_token"] = "token"
+
+    def test_api_does_not_redirect_or_expose_exceptions(self):
+        self.user.return_value = None
+        self.assertEqual(self.client.get("/api/youtube_info").status_code, 401)
+        self.user.return_value = {"id": "test", "role": "admin"}
+        with patch.object(self.gui, "ingestion_get_youtube_service", side_effect=RuntimeError("sensitive")), \
+                self.assertLogs(self.gui.app.logger, level="ERROR") as logs:
+            response = self.client.get("/api/youtube_info")
+            self.assertEqual(response.status_code, 500)
+            self.assertNotIn("sensitive", response.text + str(logs.output))
+
+    def test_stream_hides_diagnostics(self):
+        with patch.object(self.gui, "imports_restricted", return_value=False), \
+                patch.object(self.gui, "ingestion_get_youtube_service"), patch.object(self.gui, "init_ai_model"), \
+                patch.object(self.gui, "ingest_single_video", side_effect=RuntimeError("sensitive")):
+            response = self.client.post("/admin/import-video", data={"video_ids": "12345678901", "csrf_token": "token"})
+            self.assertIn("interrupted", response.text)
+            self.assertNotIn("sensitive", response.text)
+
+    def test_index_diagnostics_remain_admin_only(self):
+        error = RuntimeError("requires an index https://console.firebase.google.com/project/secret")
+        with self.gui.app.test_request_context(), patch.object(self.gui, "current_user") as user:
+            user.return_value = {"role": "user"}
+            self.assertNotIn("secret", str(self.gui.extract_index_error_info(error)))
+            user.return_value = {"role": "admin"}
+            self.assertIn("link", self.gui.extract_index_error_info(error))
+            self.assertNotIn("raw", self.gui.extract_index_error_info(error))

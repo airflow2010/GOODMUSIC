@@ -83,7 +83,7 @@ def resolve_project_id(explicit_project_id: Optional[str] = None, adc_project_id
     try:
         _, detected_project_id = google.auth.default(scopes=DEFAULT_GCP_SCOPES)
     except Exception as e:
-        print(f"Warning: Could not determine Google Cloud project ID: {e}")
+        print(f"Warning: Could not determine Google Cloud project ID: {type(e).__name__}")
         return None
     return detected_project_id
 
@@ -98,7 +98,7 @@ def get_gcp_secret(secret_id: str, project_id: str, version_id: str = "latest") 
         response = client.access_secret_version(request={"name": name})
         return response.payload.data.decode("UTF-8")
     except Exception as e:
-        print(f"⚠️  Could not fetch secret '{secret_id}': {e}")
+        print(f"⚠️  Could not fetch secret '{secret_id}': {type(e).__name__}")
         return None
 
 def _version_sort_key(version) -> tuple[int, int]:
@@ -136,13 +136,13 @@ def update_gcp_secret(
         payload = {"data": content_str.encode("UTF-8")}
         client.add_secret_version(request={"parent": parent, "payload": payload})
     except Exception as e:
-        print(f"⚠️  Could not update secret '{secret_id}': {e}")
+        print(f"⚠️  Could not update secret '{secret_id}': {type(e).__name__}")
         return False
     if destroy_old_versions:
         try:
             prune_gcp_secret_versions(client, parent, keep_latest=keep_latest)
         except Exception as e:
-            print(f"Warning: Could not prune secret versions for '{secret_id}': {e}")
+            print(f"Warning: Could not prune secret versions for '{secret_id}': {type(e).__name__}")
     return True
 
 def init_ai_model(project_id: Optional[str] = None, location: str = "europe-west4", credentials=None):
@@ -164,7 +164,7 @@ def init_ai_model(project_id: Optional[str] = None, location: str = "europe-west
     try:
         return genai.Client(api_key=api_key)
     except Exception as e:
-        print(f"⚠️ GenAI Client Init Error: {e}")
+        print(f"⚠️ GenAI Client Init Error: {type(e).__name__}")
         return None
 
 def init_firestore_db(project_id: Optional[str] = None) -> Optional[firestore.Client]:
@@ -182,7 +182,7 @@ def init_firestore_db(project_id: Optional[str] = None) -> Optional[firestore.Cl
 
         return firestore.Client(project=final_project_id, credentials=creds)
     except Exception as e:
-        print(f"⚠️  Firestore Init Error: {e}")
+        print(f"⚠️  Firestore Init Error: {type(e).__name__}")
         return None
 
 def _get_app_state_ref(db: firestore.Client):
@@ -261,7 +261,7 @@ def get_youtube_service(token_file: str = TOKEN_FILE, client_secrets_file: str =
                     with open(token_file, "wb") as token:
                         pickle.dump(creds, token)
                 except Exception as e:
-                    print(f"⚠️  Error loading credentials from secret: {e}")
+                    print(f"⚠️  Error loading credentials from secret: {type(e).__name__}")
 
     # 3. Refresh or Login if needed
     if not creds or not creds.valid:
@@ -269,7 +269,7 @@ def get_youtube_service(token_file: str = TOKEN_FILE, client_secrets_file: str =
             try:
                 creds.refresh(Request())
             except Exception as e:
-                print(f"⚠️  Token refresh failed: {e}. Initiating new login...")
+                print(f"⚠️  Token refresh failed: {type(e).__name__}. Initiating new login...")
                 creds = None
 
         if not creds:
@@ -296,7 +296,7 @@ def get_youtube_service(token_file: str = TOKEN_FILE, client_secrets_file: str =
                 print("ℹ️  Launching auth server. Ensure 'http://localhost:8080/' is in your Authorized Redirect URIs.")
                 creds = flow.run_local_server(port=8080)
             except Exception as e:
-                print(f"⚠️  Interactive login failed: {e}")
+                print(f"⚠️  Interactive login failed: {type(e).__name__}")
                 return None
         
         # 4. Save valid credentials (Local File + Secret Manager)
@@ -629,7 +629,7 @@ def _attempt_download(
         error_text = str(e)
         if "Sign in to confirm your age" in error_text:
             print("     - ⚠️  YouTube requires sign-in (Age-gated). Cookies might be invalid or account not verified.")
-        print(f"     - ⚠️ Could not fetch video formats: {e}")
+        print(f"     - ⚠️ Could not fetch video formats: {type(e).__name__}")
         if is_video_unavailable_error(error_text):
             return None, "video_unavailable"
         return None, "audio_download_failed"
@@ -802,16 +802,16 @@ def _attempt_download(
 
         except Exception as e:
             error_text = str(e)
-            last_error_text = error_text
+            last_error_text = classify_download_error(error_text)
             error_kind = classify_download_error(error_text)
             if error_kind == "video_unavailable":
-                print(f"     - ⚠️ Video unavailable: {e}")
+                print(f"     - ⚠️ Video unavailable: {type(e).__name__}")
                 return None, "video_unavailable"
             if candidate.kind == "audio" and error_kind == "stream_restricted":
                 skip_remaining_audio_only = True
                 print(
                     "     - ⚠️ Audio-only stream blocked "
-                    f"for format '{format_selector}' ({e})."
+                    f"for format '{format_selector}' ({type(e).__name__})."
                 )
                 print(
                     "     - ℹ️ Skipping remaining audio-only candidates and "
@@ -820,7 +820,7 @@ def _attempt_download(
             else:
                 print(
                     f"     - ⚠️ Audio download failed for format '{format_selector}' "
-                    f"({error_kind}): {e}"
+                    f"({error_kind}): {type(e).__name__}"
                 )
 
         # Cleanup partial files before trying the next format candidate.
@@ -955,7 +955,7 @@ def predict_genre(
                     time.sleep(retry_delay)
                     retry_delay *= 2
                     continue
-            return None, f"api_error: {str(e)}"
+            return None, f"api_error: {type(e).__name__}"
 
     try:
         text = response.text.strip()
@@ -975,7 +975,7 @@ def predict_genre(
         
         return (genre, analysis.fidelity, analysis.remarks, analysis.artist, analysis.track), None
     except Exception as e:
-        return None, f"parse_error: {str(e)}"
+        return None, f"parse_error: {type(e).__name__}"
 
 
 def ingest_single_video(
@@ -992,7 +992,7 @@ def ingest_single_video(
     try:
         doc = doc_ref.get()
     except Exception as e:
-        return {"status": "error", "message": f"Firestore error: {e}"}
+        return {"status": "error", "message": f"Firestore error: {type(e).__name__}"}
 
     if doc.exists:
         return {"status": "exists", "message": "Already in database."}
@@ -1086,7 +1086,7 @@ def ingest_single_video(
         # A concurrent importer finished while we were downloading or analyzing.
         return {"status": "exists", "message": "Already in database."}
     except Exception as e:
-        return {"status": "error", "message": f"Write failed: {e}"}
+        return {"status": "error", "message": f"Write failed: {type(e).__name__}"}
 
 
 def ingest_video_batch(

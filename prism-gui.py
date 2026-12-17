@@ -14,7 +14,7 @@ from import_validation import parse_video_ids, publication_url, youtube_id
 from typing import Optional
 
 from flask import Flask, render_template, request, redirect, url_for, Response, stream_with_context, session, g
-from werkzeug.exceptions import BadRequest, NotFound, ServiceUnavailable, TooManyRequests
+from werkzeug.exceptions import HTTPException, BadRequest, NotFound, ServiceUnavailable, TooManyRequests
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 from authlib.integrations.flask_client import OAuth
@@ -110,7 +110,7 @@ if os.path.exists(CLIENT_SECRET_FILE):
                 GOOGLE_CLIENT_ID = creds.get("client_id")
                 GOOGLE_CLIENT_SECRET = creds.get("client_secret")
     except Exception as e:
-        print(f"⚠️  Warning: Could not parse client_secret.json: {e}")
+        print(f"⚠️  Warning: Could not parse client_secret.json: {type(e).__name__}")
 elif db and db.project:
     # Try fetching from Secret Manager if file is missing
     print(f"ℹ️  client_secret.json not found. Attempting to fetch secret 'CLIENT_SECRET_JSON'...")
@@ -123,7 +123,7 @@ elif db and db.project:
                 GOOGLE_CLIENT_ID = creds.get("client_id")
                 GOOGLE_CLIENT_SECRET = creds.get("client_secret")
         except Exception as e:
-            print(f"⚠️  Warning: Could not parse secret 'CLIENT_SECRET_JSON': {e}")
+            print(f"⚠️  Warning: Could not parse secret 'CLIENT_SECRET_JSON': {type(e).__name__}")
 
 def check_prerequisites():
     """Checks for prerequisites for successful deployment and refuses to start if not met."""
@@ -187,7 +187,7 @@ def check_prerequisites():
         try:
             import yt_dlp
         except Exception as e:
-            print(f"⚠️  Warning: Unable to import yt-dlp for cookie validation: {e}")
+            print(f"⚠️  Warning: Unable to import yt-dlp for cookie validation: {type(e).__name__}")
         else:
             test_video_id = os.environ.get("YOUTUBE_COOKIE_TEST_VIDEO_ID", "BgK_Er7WZVg")
             test_url = f"https://www.youtube.com/watch?v={test_video_id}"
@@ -206,7 +206,7 @@ def check_prerequisites():
                 print(f"✅ cookies.txt validated for age-restricted access (video {test_video_id}).")
             except Exception as e:
                 print("⚠️  Warning: cookies.txt present but could not validate age-restricted access.")
-                print(f"   Details: {e}")
+                print(f"   Details: {type(e).__name__}")
                 print("   You may need to refresh cookies or verify the account.")
 
     if ADMIN_USER and (not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET):
@@ -215,7 +215,7 @@ def check_prerequisites():
         print("   Google Authentication will be disabled, falling back to Basic Auth only.")
         print("   Ensure you have a valid client_secret.json file or 'CLIENT_SECRET_JSON' in Secret Manager.")
     elif ADMIN_USER:
-        print(f"✅ Google Authentication enabled (admin): {ADMIN_USER}")
+        print("✅ Google Authentication enabled.")
     else:
         print("ℹ️  Google Authentication disabled (ADMIN_USER not set).")
 
@@ -252,7 +252,7 @@ def check_firestore_access(db_client):
         print("\n" + "!" * 60)
         print(f"❌ STARTUP ERROR: Could not read from collection '{COLLECTION_NAME}'.")
         print("!" * 60)
-        print(f"Error details: {e}")
+        print(f"Error details: {type(e).__name__}")
         print("\nINSTRUCTIONS:")
         print("   1. Ensure the Service Account has 'Cloud Datastore User' permissions.")
         print("   2. Verify the collection name is correct.")
@@ -278,7 +278,7 @@ def validate_csrf() -> bool:
     submitted = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
     if not submitted:
         return False
-    return secrets.compare_digest(token, submitted)
+    return secrets.compare_digest(token.encode(), submitted.encode())
 
 
 def reserve_attempt(keys, limit, window):
@@ -371,7 +371,7 @@ def ensure_musicvideos_cache(db, force_reload: bool = False):
                 if video.get("genre"):
                     genres.add(video["genre"])
         except Exception as exc:
-            print(f"Failed to refresh video catalog: {exc}")
+            print(f"Failed to refresh video catalog: {type(exc).__name__}")
             cache["retry_at"] = time.monotonic() + CACHE_VERSION_CHECK_SECONDS
             if cold:
                 raise ServiceUnavailable("Video catalog temporarily unavailable.") from exc
@@ -569,7 +569,7 @@ def touch_user_activity(user: dict) -> None:
         )
         session[session_key] = now.isoformat()
     except Exception as e:
-        print(f"⚠️  Failed to update user activity: {e}")
+        print(f"⚠️  Failed to update user activity: {type(e).__name__}")
 
 
 # Perform checks before initializing the app
@@ -651,6 +651,28 @@ def add_security_headers(response):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
+@app.errorhandler(Exception)
+def request_error(error):
+    # Preserve status codes, WWW-Authenticate, Retry-After and other protocol headers.
+    if isinstance(error, HTTPException):
+        return error
+    app.logger.error("Request failed on %s (%s)", request.endpoint, type(error).__name__)
+    if request.path.startswith("/api/") or request.accept_mimetypes.best == "application/json":
+        return {"error": "Request failed."}, 500
+    return "Request failed. Please try again later.", 500
+
+
+def stream_import(generate):
+    def safe_stream():
+        try:
+            yield from generate()
+        except Exception as error:
+            app.logger.error("Import failed (%s)", type(error).__name__)
+            yield "\nImport interrupted. Check the results before retrying.\n"
+
+    return Response(stream_with_context(safe_stream()), mimetype="text/plain")
+
+
 # --- Auth Decorator ---
 def authenticate():
     """Sends a 401 response that enables basic auth."""
@@ -668,6 +690,8 @@ def requires_auth(f):
             touch_user_activity(user)
             return f(*args, **kwargs)
 
+        if request.path.startswith("/api/") or request.accept_mimetypes.best == "application/json":
+            return {"error": "Sign-in required."}, 401
         if GOOGLE_AUTH_ENABLED and not session.get('prefer_legacy'):
             if session.get('google_attempted'):
                 return Response(f"Access Denied: Your account is disabled.<br><a href='{url_for('login_google')}'>Try again</a><br>or <a href='{url_for('login_legacy')}'>Legacy Login</a>", 403)
@@ -701,14 +725,16 @@ def extract_index_error_info(error: Exception):
     """Return dict with info when Firestore reports a missing composite index."""
     message = str(error)
     if "requires an index" not in message:
-        return None
+        raise error
     link_match = re.search(r"https://console\.firebase\.google\.com/\S+", message)
     link = link_match.group(0) if link_match else None
     if "currently building" in message:
         summary = "Firestore index is still building; try again in a few minutes."
     else:
         summary = "Firestore query requires a composite index."
-    return {"summary": summary, "link": link, "raw": message}
+    if current_user().get("role") != "admin":
+        return {"summary": "Catalog temporarily unavailable."}
+    return {"summary": summary, "link": link}
 
 
 def get_last_activity_ts(user_data: dict) -> Optional[datetime]:
@@ -785,7 +811,7 @@ def delete_user_and_ratings(user_id: str, *, expected_update_time=None) -> dict:
         user_ref.delete(option=db.write_option(last_update_time=snapshot.update_time))
         result["deleted"] = True
     except Exception:
-        app.logger.exception("Account cleanup failed")
+        app.logger.error("Account cleanup failed")
         result["error"] = "Account cleanup incomplete. Please retry."
     return result
 
@@ -919,7 +945,7 @@ def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
     except ServiceUnavailable:
         raise
     except Exception as e:
-        print(f"An error occurred while fetching/filtering videos: {e}")
+        print(f"An error occurred while fetching/filtering videos: {type(e).__name__}")
         return [], extract_index_error_info(e)
 
 
@@ -1032,7 +1058,7 @@ def rating_mode():
     Presents a random, unrated music video to the user.
     """
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
 
     user = current_user()
     index_error = None
@@ -1064,7 +1090,7 @@ def rating_mode():
     except ServiceUnavailable:
         raise
     except Exception as e:
-        print(f"An error occurred while fetching videos: {e}")
+        print(f"An error occurred while fetching videos: {type(e).__name__}")
         index_error = extract_index_error_info(e)
         sorted_genres = []
         unrated_videos = []
@@ -1092,7 +1118,7 @@ def playing_mode():
     Presents a random, filtered music video to the user, with editing capabilities.
     """
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
 
     user = current_user()
 
@@ -1124,7 +1150,7 @@ def playing_mode():
         base_genres = cache.get("base_genres") or set()
         sorted_genres = collect_genres_for_user(cached_videos, user, base_genres)
     except Exception as e:
-        print(f"An error occurred while fetching genres: {e}")
+        print(f"An error occurred while fetching genres: {type(e).__name__}")
         sorted_genres = []
 
     export_message = request.args.get('export_message')
@@ -1150,7 +1176,7 @@ def admin_mode():
     Secret admin page with database statistics.
     """
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
 
     user = current_user()
     is_admin = user.get("role") == "admin"
@@ -1224,7 +1250,7 @@ def admin_mode():
                 )
                 import_requests = import_requests[:50]
             except Exception as e:
-                print(f"An error occurred while fetching import requests: {e}")
+                print(f"An error occurred while fetching import requests: {type(e).__name__}")
 
         users = []
         inactive_days = request.args.get("inactive_days", type=int)
@@ -1269,7 +1295,7 @@ def admin_mode():
                     })
                 users.sort(key=lambda u: (u["protected"], u["id"]))
             except Exception as e:
-                print(f"An error occurred while fetching users: {e}")
+                print(f"An error occurred while fetching users: {type(e).__name__}")
 
         return render_template(
             'admin.html',
@@ -1289,7 +1315,7 @@ def admin_mode():
     except ServiceUnavailable:
         raise
     except Exception as e:
-        return f"An error occurred: {e}", 500
+        return request_error(e)
 
 
 @app.route("/admin/database")
@@ -1298,7 +1324,7 @@ def admin_mode():
 def admin_database():
     """Admin database view with sortable, filterable table."""
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
     user = current_user()
 
     def serialize_value(value):
@@ -1368,7 +1394,7 @@ def admin_database():
     except ServiceUnavailable:
         raise
     except Exception as e:
-        return f"An error occurred: {e}", 500
+        return request_error(e)
 
 
 @app.route("/request-import", methods=["POST"])
@@ -1377,7 +1403,7 @@ def admin_database():
 def request_import():
     """Allow non-admin users to suggest new imports for review."""
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
 
     user = current_user()
     request_type = (request.form.get("request_type") or "").strip()
@@ -1403,7 +1429,7 @@ def request_import():
     try:
         db.collection(IMPORT_REQUESTS_COLLECTION).add(data)
     except Exception as e:
-        return f"An error occurred: {e}", 500
+        return request_error(e)
 
     return redirect(url_for("admin_mode", request_submitted="1"))
 
@@ -1415,7 +1441,7 @@ def request_import():
 def update_import_request(request_id):
     """Update status for an import request."""
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
 
     user = current_user()
     status = (request.form.get("status") or "").strip()
@@ -1429,7 +1455,7 @@ def update_import_request(request_id):
             "processed_at": firestore.SERVER_TIMESTAMP,
         })
     except Exception as e:
-        return f"An error occurred: {e}", 500
+        return request_error(e)
 
     return redirect(url_for("admin_mode"))
 
@@ -1441,7 +1467,7 @@ def update_import_request(request_id):
 def delete_user():
     """Delete a user and remove their ratings."""
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
     user = current_user()
     user_id = (request.form.get("user_id") or "").strip()
     if not user_id:
@@ -1468,7 +1494,7 @@ def delete_user():
 def delete_own_account():
     """Allow non-admin users to delete their own account and ratings."""
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
     user = current_user()
     if user.get("role") == "admin":
         return redirect(url_for("admin_mode", user_message="Admin account cannot be deleted."))
@@ -1492,7 +1518,7 @@ def delete_own_account():
 def purge_inactive_users():
     """Delete users inactive for N days and remove their ratings."""
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
     user = current_user()
     raw_days = (request.form.get("inactive_days") or "").strip()
     try:
@@ -1560,7 +1586,7 @@ def save_rating(video_id):
     Saves the user's rating and other attributes to the database.
     """
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        raise ServiceUnavailable()
 
     try:
         save_video_rating(video_id, current_user(), request.form)
@@ -1568,7 +1594,7 @@ def save_rating(video_id):
     except (BadRequest, NotFound, ServiceUnavailable):
         raise
     except Exception as e:
-        return f"An error occurred: {e}", 500
+        return request_error(e)
 
     # Redirect to the next video to rate
     return redirect(url_for('rating_mode'))
@@ -1593,7 +1619,7 @@ def save_play_rating(video_id):
             return {"saved": False}, 503
         raise
     except Exception:
-        app.logger.exception("Could not save play rating")
+        app.logger.error("Could not save play rating")
         return ({"saved": False}, 500) if wants_json else ("Could not save rating.", 500)
 
     if wants_json:
@@ -1618,7 +1644,7 @@ def api_youtube_info():
     """Returns the connected YouTube channel and list of playlists."""
     yt = ingestion_get_youtube_service()
     if not yt:
-        return {"error": "Not authenticated. Please run scrape scripts locally once to generate token.pickle."}
+        return {"error": "YouTube is not connected."}, 503
     
     try:
         # Get Channel Info
@@ -1636,7 +1662,8 @@ def api_youtube_info():
             
         return {"channel": channel_title, "playlists": playlists}
     except Exception as e:
-        return {"error": str(e)}
+        app.logger.warning("YouTube listing failed (%s)", type(e).__name__)
+        return {"error": "YouTube unavailable."}, 503
 
 @app.route("/export_playlist", methods=['POST'])
 @requires_auth
@@ -1690,23 +1717,20 @@ def export_playlist():
             if vid in existing_ids:
                 skipped_count += 1
                 continue
-            try:
-                yt.playlistItems().insert(part="snippet", body={
-                    "snippet": {"playlistId": target_playlist_id, "resourceId": {"kind": "youtube#video", "videoId": vid}}
-                }).execute()
-                added_count += 1
-                existing_ids.add(vid)
-            except HttpError as e:
-                if "quotaExceeded" in str(e):
-                    error_msg = "YouTube API quota exceeded."
-                    break
+            yt.playlistItems().insert(part="snippet", body={
+                "snippet": {"playlistId": target_playlist_id, "resourceId": {"kind": "youtube#video", "videoId": vid}}
+            }).execute()
+            added_count += 1
+            existing_ids.add(vid)
     except HttpError as e:
-        if e.resp.status == 403 and "insufficientPermissions" in str(e):
+        if "quotaExceeded" in str(e):
+            error_msg = "YouTube API quota exceeded."
+        elif e.resp.status == 403 and "insufficientPermissions" in str(e):
             error_msg = "Error: Insufficient permissions. Please delete token.pickle and re-run scrape_to_firestore.py locally."
         else:
-            error_msg = f"YouTube API Error: {str(e)}"
+            error_msg = "YouTube request failed."
     except Exception as e:
-        error_msg = f"Error: {str(e)}"
+        error_msg = "Export failed."
 
     msg = f"Exported {added_count} videos. {skipped_count} skipped (duplicates)."
     if error_msg:
@@ -1735,7 +1759,7 @@ def import_playlist():
         try:
             ids = fetch_playlist_video_ids(yt, playlist_id)
         except Exception as e:
-            yield f"❌ Error fetching playlist: {e}\n"
+            yield "❌ Could not fetch playlist.\n"
             return
 
         if not ids:
@@ -1777,11 +1801,11 @@ def import_playlist():
                 yield f"[{idx}/{total}] ⚠️  Unavailable/private {vid}\n"
             else:
                 errors += 1
-                yield f"[{idx}/{total}] ❌ Error {vid}: {result.get('message')}\n"
+                yield f"[{idx}/{total}] ❌ Import failed for {vid}\n"
 
         yield f"\nSummary: {added} added, {exists} existing, {unavailable} unavailable, {errors} errors.\n"
 
-    return Response(stream_with_context(generate()), mimetype="text/plain")
+    return stream_import(generate)
 
 @app.route("/admin/import-video", methods=["POST"])
 @requires_auth
@@ -1830,11 +1854,11 @@ def import_video():
                 yield f"[{idx}/{total}] ⚠️  Unavailable/private {vid}\n"
             else:
                 errors += 1
-                yield f"[{idx}/{total}] ❌ Error {vid}: {result.get('message')}\n"
+                yield f"[{idx}/{total}] ❌ Import failed for {vid}\n"
 
         yield f"\nSummary: {added} added, {exists} existing, {unavailable} unavailable, {errors} errors.\n"
 
-    return Response(stream_with_context(generate()), mimetype="text/plain")
+    return stream_import(generate)
 
 @app.route("/admin/run-scraper", methods=["POST"])
 @requires_auth
@@ -1862,7 +1886,7 @@ def run_scraper():
             '--substack', substack_url
         ]
         
-        yield f"🚀 Executing command: {' '.join(cmd)}\n\n"
+        yield "Starting archive import.\n"
         
         try:
             process = subprocess.Popen(
@@ -1875,7 +1899,10 @@ def run_scraper():
             
             # Read output line by line and yield to the browser
             for line in iter(process.stdout.readline, ''):
-                yield line
+                # Stream progress counters only. Child diagnostics may include sensitive URLs.
+                progress = re.match(r"^\[(\d+)/(\d+)\] Processing ", line)
+                if progress:
+                    yield f"Processing post {progress[1]} of {progress[2]}\n"
                 
             process.stdout.close()
             return_code = process.wait()
@@ -1886,9 +1913,9 @@ def run_scraper():
                 yield "\n✅ Script finished successfully."
                 
         except Exception as e:
-            yield f"\n❌ Error executing script: {str(e)}"
+            yield "\n❌ Scraper failed.\n"
 
-    return Response(stream_with_context(generate()), mimetype='text/plain')
+    return stream_import(generate)
 
 if __name__ == "__main__":
     # Use PORT environment variable for Cloud Run

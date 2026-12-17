@@ -317,30 +317,36 @@
         fetch(url, {
             method: 'POST',
             body: formData,
+            redirect: 'error',
             headers: {
                 'X-CSRF-Token': csrfToken
             }
         })
             .then(response => {
+                if (!response.ok) {
+                    outputEl.textContent = response.status === 400 ? 'Invalid import input.' :
+                        'Import failed (HTTP ' + response.status + ').';
+                    return;
+                }
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
 
                 function read() {
-                    reader.read().then(({ done, value }) => {
+                    return reader.read().then(({ done, value }) => {
                         if (done) {
                             outputEl.textContent += '\n--- End of Stream ---';
                             return;
                         }
-                        const text = decoder.decode(value);
+                        const text = decoder.decode(value, {stream: true});
                         outputEl.textContent += text;
                         outputEl.scrollTop = outputEl.scrollHeight;
-                        read();
+                        return read();
                     });
                 }
-                read();
+                return read();
             })
-            .catch(err => {
-                outputEl.textContent += `\nError: ${err}`;
+            .catch(() => {
+                outputEl.textContent += "\nConnection lost. Check the results before retrying.";
             });
     }
 
