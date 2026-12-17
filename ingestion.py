@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional
 
 import google.auth
+from google.api_core.exceptions import AlreadyExists
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.cloud import firestore
@@ -199,6 +200,8 @@ def commit_catalog_batch(db: firestore.Client, batch) -> Optional[int]:
     }, merge=True)
     try:
         version_write = batch.commit()[-1]
+    except AlreadyExists:
+        raise
     except Exception:
         print("Failed to commit catalog changes and version.")
         raise
@@ -1162,7 +1165,7 @@ def ingest_single_video(
 
     try:
         batch = db.batch()
-        batch.set(doc_ref, data)
+        batch.create(doc_ref, data)
         new_version = commit_catalog_batch(db, batch)
         return {
             "status": "added",
@@ -1171,6 +1174,9 @@ def ingest_single_video(
             "data": data,
             "version": new_version,
         }
+    except AlreadyExists:
+        # A concurrent importer finished while we were downloading or analyzing.
+        return {"status": "exists", "message": "Already in database."}
     except Exception as e:
         return {"status": "error", "message": f"Write failed: {e}"}
 

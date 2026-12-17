@@ -256,3 +256,38 @@ class DeletionTests(GuiTests):
         self.assertFalse(self.gui.delete_user_and_ratings("demo")["deleted"])
         self.stream.assert_not_called()
         self.user.delete.assert_not_called()
+
+
+class ImportTests(unittest.TestCase):
+    def setUp(self):
+        import ingestion
+        self.ingest = ingestion.ingest_single_video
+        self.db = Mock()
+        self.ref = self.db.collection.return_value.document.return_value
+        self.ref.get.return_value.exists = False
+        self.predict = self.enterContext(patch.object(ingestion, "predict_genre",
+                                                       return_value=(("Pop", 90, "", "A", "B"), None)))
+        self.enterContext(patch.object(ingestion, "fetch_resolution", return_value=2160))
+
+    def test_existing_video_skips_analysis(self):
+        self.ref.get.return_value.exists = True
+        result = self.ingest(self.db, None, "video", "test")
+        self.assertEqual(result["status"], "exists")
+        self.predict.assert_not_called()
+        self.db.batch.assert_not_called()
+
+    def test_concurrent_create_is_a_duplicate_and_never_replaces(self):
+        from google.api_core.exceptions import AlreadyExists
+        batch = self.db.batch.return_value
+        batch.commit.side_effect = AlreadyExists("concurrent insert")
+        result = self.ingest(self.db, None, "video", "test")
+        self.assertEqual(result["status"], "exists")
+        batch.create.assert_called_once()
+        self.ref.set.assert_not_called()
+        self.ref.update.assert_not_called()
+        batch.commit.assert_called_once()
+
+    def test_other_write_errors_are_not_reported_as_duplicates(self):
+        self.db.batch.return_value.commit.side_effect = RuntimeError("offline")
+        result = self.ingest(self.db, None, "video", "test")
+        self.assertEqual(result["status"], "error")

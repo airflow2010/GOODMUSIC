@@ -67,7 +67,7 @@ class ResolutionTests(unittest.TestCase):
             ]
             result = ingestion.ingest_single_video(db, None, Path(directory).name, "test", model)
         self.assertEqual(result["status"], "added")
-        self.assertEqual(db.batch.return_value.set.call_args.args[1]["youtube_max_resolution"], 2160)
+        self.assertEqual(db.batch.return_value.create.call_args.args[1]["youtube_max_resolution"], 2160)
         self.assertEqual(extract.call_count, 2)
 
     @patch("ingestion.commit_catalog_batch")
