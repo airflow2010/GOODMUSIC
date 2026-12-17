@@ -6,7 +6,7 @@ from http.cookiejar import MozillaCookieJar
 
 import requests
 
-from ingestion import COLLECTION_NAME, bump_db_version, init_firestore_db
+from ingestion import COLLECTION_NAME, commit_catalog_batch, init_firestore_db
 from video_resolution import fetch_resolution
 
 
@@ -60,8 +60,7 @@ def backfill(db, session, *, limit=0, dry_run=False, delay=2):
             batch = db.batch()
             for reference, resolution in updates.items():
                 batch.update(reference, {"youtube_max_resolution": resolution})
-            batch.commit()
-            bump_db_version(db)
+            commit_catalog_batch(db, batch)
         print(f"{found + failures}/{len(pending)} checked, {found} resolved, {four_k} 4K+, {failures} unknown", flush=True)
         if not updates and len(group) == 25:
             raise RuntimeError("No resolutions found in 25 videos. Check YouTube access before retrying.")

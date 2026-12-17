@@ -13,7 +13,7 @@ class MigrationTests(unittest.TestCase):
         self.video = Mock(id="video")
         self.db.collection.return_value.stream.return_value = [self.video]
         self.enterContext(patch.object(migrate_ratings, "init_firestore_db", return_value=self.db))
-        self.bump = self.enterContext(patch.object(migrate_ratings, "bump_db_version"))
+        self.bump = self.enterContext(patch.object(migrate_ratings, "update_catalog_document"))
 
     def migrate(self, *args):
         with patch("sys.argv", ["migrate_ratings.py", "--admin-user", "demo", *args]):
@@ -40,7 +40,7 @@ class MigrationTests(unittest.TestCase):
         self.video.to_dict.return_value = {"date_rated": 1}
         self.migrate("--add-rand")
         self.user.set.assert_called_once()
-        data = self.video.reference.update.call_args.args[0]
+        data = self.bump.call_args.args[2]
         self.assertIn("rand", data)
         self.assertEqual(data["ratings.custom"]["rated_at"], 1)
 
@@ -53,7 +53,7 @@ class GuiTests(unittest.TestCase):
 
     def setUp(self):
         self.db = self.enterContext(patch.object(self.gui, "db"))
-        self.bump = self.enterContext(patch.object(self.gui, "bump_db_version"))
+        self.bump = self.enterContext(patch.object(self.gui, "commit_catalog_batch"))
 
 
 class AuthenticationTests(GuiTests):
@@ -88,3 +88,100 @@ class AuthenticationTests(GuiTests):
             self.gui.touch_user_activity({"id": self.email})
             self.gui.touch_user_activity({"id": self.email})
         self.user.set.assert_called_once_with({"last_seen_at": self.gui.firestore.SERVER_TIMESTAMP}, merge=True)
+
+
+class CatalogTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(self.gui, "MUSICVIDEOS_CACHE", {
+            "videos": None, "by_id": {}, "base_genres": set(), "version": None,
+            "loaded_at": 0, "last_version_check": 0,
+        }))
+        self.read = self.enterContext(patch.object(self.gui, "read_db_version", return_value=8))
+        self.stream = self.db.collection.return_value.stream
+        self.doc = Mock(id="video", exists=True)
+        self.doc.to_dict.return_value = {"genre": "Pop"}
+        self.stream.return_value = [self.doc]
+
+    def get_cache(self):
+        return self.gui.ensure_musicvideos_cache(self.db)
+
+    def test_external_change_seen_after_check_interval(self):
+        cache = self.get_cache()
+        self.doc.to_dict.return_value = {"genre": "Pop", "youtube_max_resolution": 2160}
+        self.read.return_value = 9
+        self.assertIs(cache, self.get_cache())
+        cache["last_version_check"] = -100
+        self.assertEqual(self.get_cache()["by_id"]["video"]["youtube_max_resolution"], 2160)
+        self.assertEqual(self.stream.call_count, 2)
+
+    def test_local_rating_and_import_avoid_reload(self):
+        self.get_cache()
+        with patch.object(self.gui, "update_catalog_document", return_value=9):
+            self.gui.save_video_rating("video", {"rating_key": "user"}, {"rating_music": "5"})
+        self.gui.apply_catalog_change("second", 10, new_video={"genre": "Jazz"})
+        cache = self.get_cache()
+        self.assertEqual(cache["version"], 10)
+        self.assertEqual(cache["by_id"]["video"]["ratings"]["user"]["rating_music"], 5)
+        self.assertIn("Jazz", cache["base_genres"])
+        self.assertEqual(len(cache["videos"]), 2)
+        self.stream.assert_called_once()
+
+    def test_version_gap_or_missing_result_requires_reload(self):
+        self.get_cache()
+        for version in (10, None):
+            self.gui.apply_catalog_change("second", version, new_video={"genre": "Jazz"})
+            self.assertIsNone(self.gui.MUSICVIDEOS_CACHE["version"])
+            self.read.return_value += 2
+            self.assertEqual(self.get_cache()["version"], self.read.return_value)
+        self.assertEqual(self.stream.call_count, 3)
+
+    def test_failed_reload_keeps_previous_snapshot_and_retries(self):
+        cache = self.get_cache()
+        cache["loaded_at"] = -10000
+        self.stream.side_effect = RuntimeError("offline")
+        self.assertIs(cache, self.get_cache())
+        self.assertEqual(cache["version"], 8)
+        self.assertIs(cache, self.get_cache())
+        self.assertEqual(self.stream.call_count, 2)
+        cache["retry_at"] = 0
+        self.stream.side_effect = None
+        self.assertIsNot(self.get_cache(), cache)
+
+    def test_unavailable_cold_cache_returns_503(self):
+        self.read.side_effect = RuntimeError("offline")
+        with patch.object(self.gui, "resolve_request_user", return_value={"rating_key": "user"}), \
+             patch.object(self.gui, "touch_user_activity"):
+            for path in ("/rate", "/play", "/admin"):
+                self.assertEqual(self.gui.app.test_client().get(path).status_code, 503)
+
+    def test_concurrent_requests_share_one_reload(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        started, release = Event(), Event()
+
+        def stream():
+            started.set()
+            release.wait(2)
+            return [self.doc]
+
+        self.stream.side_effect = stream
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            calls = [pool.submit(self.get_cache) for _ in range(4)]
+            self.assertTrue(started.wait(2))
+            release.set()
+            self.assertTrue(all(call.result()["version"] == 8 for call in calls))
+        self.stream.assert_called_once()
+
+    def test_catalog_commit_returns_actual_increment_without_extra_read(self):
+        import ingestion
+        from google.cloud.firestore_v1.types import WriteResult, Value
+        batch = self.db.batch.return_value
+        batch.commit.return_value = [WriteResult(), WriteResult(
+            transform_results=[Value(timestamp_value="2026-01-01T00:00:00Z"), Value(integer_value=9)]
+        )]
+        self.assertEqual(ingestion.update_catalog_document(self.db, self.doc, {"genre": "Jazz"}), 9)
+        batch.update.assert_called_once_with(self.doc, {"genre": "Jazz"})
+        batch.set.assert_called_once()
+        batch.commit.assert_called_once()
+        self.db.collection.return_value.document.return_value.get.assert_not_called()

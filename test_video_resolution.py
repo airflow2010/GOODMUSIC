@@ -43,7 +43,7 @@ class ResolutionTests(unittest.TestCase):
         response.text = "var ytInitialPlayerResponse = " + json.dumps(player)
         self.assertIsNone(fetch_resolution("video", session))
 
-    @patch("ingestion.bump_db_version")
+    @patch("ingestion.commit_catalog_batch")
     @patch("ingestion.shutil.which", return_value=None)
     @patch("ingestion.yt_dlp.YoutubeDL")
     def test_import_uses_full_list_even_when_downloading_audio(self, ydl, which, bump):
@@ -67,10 +67,10 @@ class ResolutionTests(unittest.TestCase):
             ]
             result = ingestion.ingest_single_video(db, None, Path(directory).name, "test", model)
         self.assertEqual(result["status"], "added")
-        self.assertEqual(doc.set.call_args.args[0]["youtube_max_resolution"], 2160)
+        self.assertEqual(db.batch.return_value.set.call_args.args[1]["youtube_max_resolution"], 2160)
         self.assertEqual(extract.call_count, 2)
 
-    @patch("ingestion.bump_db_version")
+    @patch("ingestion.commit_catalog_batch")
     @patch("ingestion.predict_genre", return_value=(("Pop", 90, "Test", "A", "B"), None))
     @patch("ingestion.fetch_resolution")
     def test_import_with_audio_only(self, fetch, predict, bump):
@@ -91,7 +91,7 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(backfill_resolutions.lookup("id", Mock()), 1080)
         sleep.assert_called_once_with(120)
 
-    @patch("backfill_resolutions.bump_db_version")
+    @patch("backfill_resolutions.commit_catalog_batch")
     @patch("backfill_resolutions.lookup")
     def test_backfill_only_updates_missing_successful_results(self, lookup, bump):
         db = Mock()
@@ -105,8 +105,7 @@ class ResolutionTests(unittest.TestCase):
         bump.assert_not_called()
         self.assertEqual(backfill_resolutions.backfill(db, Mock(), delay=0), 1)
         db.batch.return_value.update.assert_called_once_with(docs[1].reference, {"youtube_max_resolution": 2160})
-        db.batch.return_value.commit.assert_called_once()
-        bump.assert_called_once_with(db)
+        bump.assert_called_once_with(db, db.batch.return_value)
 
 
 def load_test_gui():
@@ -143,7 +142,7 @@ class PlayTests(unittest.TestCase):
             "id": "test", "rating_key": "test", "role": "admin",
         }))
         self.enterContext(patch.object(self.gui, "touch_user_activity"))
-        self.enterContext(patch.object(self.gui, "bump_db_version", return_value=1))
+        self.enterContext(patch.object(self.gui, "update_catalog_document", return_value=1))
         with self.client.session_transaction() as session:
             session["_csrf_token"] = "token"
 

@@ -7,7 +7,7 @@ import google.auth
 from google.cloud import firestore
 from google.genai import types
 from pydantic import BaseModel, Field
-from ingestion import init_ai_model, init_firestore_db, AI_MODEL_NAME, bump_db_version
+from ingestion import init_ai_model, init_firestore_db, AI_MODEL_NAME, update_catalog_document
 
 # ====== Configuration ======
 COLLECTION_NAME = "musicvideos"
@@ -142,8 +142,7 @@ def main():
         # 3. Apply updates
         if updates:
             try:
-                db.collection(COLLECTION_NAME).document(video_id).update(updates)
-                bump_db_version(db)
+                update_catalog_document(db, db.collection(COLLECTION_NAME).document(video_id), updates)
                 print("   ✅ Document updated successfully.")
                 count_updated += 1
             except Exception as e:

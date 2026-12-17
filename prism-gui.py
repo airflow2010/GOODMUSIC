@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 from typing import Optional
 
 from flask import Flask, render_template, request, redirect, url_for, Response, stream_with_context, session, g
+from werkzeug.exceptions import ServiceUnavailable
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 from authlib.integrations.flask_client import OAuth
@@ -29,7 +30,8 @@ from ingestion import (
     AI_MODEL_NAME,
     get_gcp_secret,
     read_db_version,
-    bump_db_version,
+    commit_catalog_batch,
+    update_catalog_document,
 )
 
 load_dotenv()
@@ -49,7 +51,7 @@ MAX_IMPORT_VIDEO_IDS = 50
 
 RATE_LIMIT_BUCKETS = {}
 
-CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "300"))
+CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "3600"))
 CACHE_VERSION_CHECK_SECONDS = int(os.environ.get("CACHE_VERSION_CHECK_SECONDS", "5"))
 MUSICVIDEOS_CACHE = {
     "videos": None,
@@ -294,107 +296,89 @@ def _normalize_cache_timestamp(value):
         return datetime.now(timezone.utc)
     return value
 
-def refresh_musicvideos_cache(db, version: Optional[int] = None):
-    if not db:
-        return MUSICVIDEOS_CACHE
-    try:
-        docs = db.collection(COLLECTION_NAME).stream()
-        videos = []
-        by_id = {}
-        base_genres = set()
-        for doc in docs:
-            if not doc.exists:
-                continue
-            data = doc.to_dict() or {}
-            data["video_id"] = doc.id
-            videos.append(data)
-            by_id[doc.id] = data
-            if data.get("genre"):
-                base_genres.add(data.get("genre"))
-    except Exception as e:
-        print(f"⚠️  Failed to refresh cache: {e}")
-        return MUSICVIDEOS_CACHE
-
-    if version is None:
-        version = read_db_version(db)
-    now = time.time()
-    with CACHE_LOCK:
-        MUSICVIDEOS_CACHE["videos"] = videos
-        MUSICVIDEOS_CACHE["by_id"] = by_id
-        MUSICVIDEOS_CACHE["base_genres"] = base_genres
-        MUSICVIDEOS_CACHE["loaded_at"] = now
-        MUSICVIDEOS_CACHE["version"] = version
-        MUSICVIDEOS_CACHE["last_version_check"] = now
-    return MUSICVIDEOS_CACHE
-
 def ensure_musicvideos_cache(db, force_reload: bool = False):
-    if not db:
+    """Serialize checks and reloads, publishing only complete snapshots."""
+    global MUSICVIDEOS_CACHE
+    with CACHE_LOCK:
+        cache = MUSICVIDEOS_CACHE
+        now = time.monotonic()
+        cold = cache["videos"] is None
+        expired = now - cache["loaded_at"] >= CACHE_TTL_SECONDS
+        due = now - cache["last_version_check"] >= CACHE_VERSION_CHECK_SECONDS
+        if not force_reload and now < cache.get("retry_at", 0):
+            if cold:
+                raise ServiceUnavailable("Video catalog temporarily unavailable.")
+            return cache
+        if not (force_reload or cold or expired or due or cache["version"] is None):
+            return cache
+        try:
+            # Read before streaming so a concurrent write can never make an
+            # older snapshot look newer than its contents.
+            version = read_db_version(db)
+            if not (force_reload or cold or expired) and version == cache["version"]:
+                cache["last_version_check"] = now
+                return cache
+            videos = []
+            by_id = {}
+            genres = set()
+            for doc in db.collection(COLLECTION_NAME).stream():
+                if not doc.exists:
+                    continue
+                video = doc.to_dict() or {}
+                video["video_id"] = doc.id
+                videos.append(video)
+                by_id[doc.id] = video
+                if video.get("genre"):
+                    genres.add(video["genre"])
+        except Exception as exc:
+            print(f"Failed to refresh video catalog: {exc}")
+            cache["retry_at"] = time.monotonic() + CACHE_VERSION_CHECK_SECONDS
+            if cold:
+                raise ServiceUnavailable("Video catalog temporarily unavailable.") from exc
+            return cache
+
+        MUSICVIDEOS_CACHE = {
+            "videos": videos, "by_id": by_id, "base_genres": genres,
+            "loaded_at": time.monotonic(), "last_version_check": now, "version": version,
+        }
         return MUSICVIDEOS_CACHE
-    now = time.time()
-    if force_reload or MUSICVIDEOS_CACHE["videos"] is None:
-        return refresh_musicvideos_cache(db)
-    if now - MUSICVIDEOS_CACHE["loaded_at"] > CACHE_TTL_SECONDS:
-        return refresh_musicvideos_cache(db)
-    if now - MUSICVIDEOS_CACHE["last_version_check"] > CACHE_VERSION_CHECK_SECONDS:
-        version = read_db_version(db)
-        with CACHE_LOCK:
-            MUSICVIDEOS_CACHE["last_version_check"] = now
-        if MUSICVIDEOS_CACHE["version"] != version:
-            return refresh_musicvideos_cache(db, version=version)
-        with CACHE_LOCK:
-            MUSICVIDEOS_CACHE["version"] = version
-    return MUSICVIDEOS_CACHE
 
-def set_cache_version(new_version: Optional[int]) -> None:
-    if new_version is None:
-        return
-    with CACHE_LOCK:
-        MUSICVIDEOS_CACHE["version"] = new_version
-        MUSICVIDEOS_CACHE["last_version_check"] = time.time()
 
-def apply_rating_to_cache(db, video_id: str, user: dict, rating_data: dict) -> None:
-    if not db:
-        return
-    cache = ensure_musicvideos_cache(db)
-    if not cache.get("by_id"):
-        return
-    rating_key = user.get("rating_key")
-    if not rating_key:
-        return
+def invalidate_catalog_cache():
     with CACHE_LOCK:
-        video = cache["by_id"].get(video_id)
-        if not video:
+        MUSICVIDEOS_CACHE["version"] = None
+        MUSICVIDEOS_CACHE.pop("retry_at", None)
+
+
+def apply_catalog_change(video_id, version, *, new_video=None, rating_key=None, rating=None):
+    """Apply exactly the next committed change, or require a reload on the next read."""
+    with CACHE_LOCK:
+        cache = MUSICVIDEOS_CACHE
+        current = cache["version"]
+        if cache["videos"] is None or current is None:
             return
-        ratings = video.get("ratings") or {}
-        existing = ratings.get(rating_key, {})
-        merged = dict(existing)
-        now = datetime.now(timezone.utc)
-        for key, value in rating_data.items():
-            if value is firestore.SERVER_TIMESTAMP:
-                value = now
-            merged[key] = value
-        ratings[rating_key] = merged
-        video["ratings"] = ratings
-
-def apply_new_video_to_cache(db, video_id: str, data: dict) -> None:
-    if not db or not data:
-        return
-    cache = ensure_musicvideos_cache(db)
-    if cache.get("videos") is None:
-        return
-    cache_data = dict(data)
-    cache_data["video_id"] = video_id
-    cache_data["date_prism"] = _normalize_cache_timestamp(cache_data.get("date_prism"))
-    with CACHE_LOCK:
-        if video_id in cache["by_id"]:
-            cache["by_id"][video_id].update(cache_data)
+        if version is not None and version <= current:
+            return  # A newer reload already includes this write.
+        if version != current + 1:
+            cache["version"] = None
+            return
+        video = cache["by_id"].get(video_id)
+        if new_video is not None and video is None:
+            video = dict(new_video, video_id=video_id)
+            video["date_prism"] = _normalize_cache_timestamp(video.get("date_prism"))
+            cache["by_id"][video_id] = video
+            cache["videos"].append(video)
+            if video.get("genre"):
+                cache["base_genres"].add(video["genre"])
+        elif rating_key and rating and video is not None:
+            ratings = dict(video.get("ratings") or {})
+            ratings[rating_key] = {k: _normalize_cache_timestamp(v) for k, v in rating.items()}
+            video["ratings"] = ratings
         else:
-            cache["videos"].append(cache_data)
-            cache["by_id"][video_id] = cache_data
-        if cache_data.get("genre"):
-            base_genres = cache.get("base_genres") or set()
-            base_genres.add(cache_data.get("genre"))
-            cache["base_genres"] = base_genres
+            cache["version"] = None
+            return
+        cache["version"] = version
+
 
 def collect_genres_for_user(videos: list, user: dict, base_genres: Optional[set] = None) -> list:
     unique_genres = set(base_genres or [])
@@ -766,16 +750,15 @@ def delete_user_and_ratings(user_id: str) -> dict:
         pending += 1
         removed += 1
         if pending >= 400:
-            batch.commit()
-            set_cache_version(bump_db_version(db))
+            commit_catalog_batch(db, batch)
+            invalidate_catalog_cache()
             batch = db.batch()
             pending = 0
     if pending:
-        batch.commit()
-        set_cache_version(bump_db_version(db))
+        commit_catalog_batch(db, batch)
+        invalidate_catalog_cache()
 
     db.collection(USERS_COLLECTION).document(user_id).delete()
-    set_cache_version(bump_db_version(db))
     return {"deleted": True, "ratings_removed": removed}
 
 def coerce_int(value, default):
@@ -900,6 +883,8 @@ def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
 
         candidate_videos.sort(key=lambda x: (str(x.get("artist") or "").lower(), str(x.get("track") or "").lower()))
         return candidate_videos, None
+    except ServiceUnavailable:
+        raise
     except Exception as e:
         print(f"An error occurred while fetching/filtering videos: {e}")
         return [], extract_index_error_info(e)
@@ -1075,6 +1060,8 @@ def rating_mode():
         unique_genres.discard("Unknown")
         sorted_genres = sorted(list(unique_genres))
         videos_left = len(unrated_videos)
+    except ServiceUnavailable:
+        raise
     except Exception as e:
         print(f"An error occurred while fetching videos: {e}")
         index_error = extract_index_error_info(e)
@@ -1300,6 +1287,8 @@ def admin_mode():
             inactive_days=inactive_days or "",
         )
 
+    except ServiceUnavailable:
+        raise
     except Exception as e:
         return f"An error occurred: {e}", 500
 
@@ -1377,6 +1366,8 @@ def admin_database():
             rows=rows,
             total_entries=len(rows),
         )
+    except ServiceUnavailable:
+        raise
     except Exception as e:
         return f"An error occurred: {e}", 500
 
@@ -1589,6 +1580,15 @@ def skip_video():
     }
     return redirect(url_for('playing_mode', **{k: v for k, v in filters.items() if v is not None}))
 
+def save_video_rating(video_id, user, form):
+    video = get_cached_video(db, video_id)
+    rating = build_rating_update(video, user, form)
+    key = user["rating_key"]
+    ref = db.collection(COLLECTION_NAME).document(video_id)
+    version = update_catalog_document(db, ref, {f"ratings.{key}": rating})
+    apply_catalog_change(video_id, version, rating_key=key, rating=rating)
+
+
 @app.route("/save_rating/<string:video_id>", methods=['POST'])
 @requires_auth
 @requires_csrf
@@ -1600,15 +1600,10 @@ def save_rating(video_id):
         return "Error: Firestore client not initialized.", 500
 
     try:
-        user = current_user()
-        cache = ensure_musicvideos_cache(db)
-        video_data = cache.get("by_id", {}).get(video_id)
-        rating_data = build_rating_update(video_data, user, request.form)
-        doc_ref = db.collection(COLLECTION_NAME).document(video_id)
-        doc_ref.update({f"ratings.{user.get('rating_key')}": rating_data})
-        apply_rating_to_cache(db, video_id, user, rating_data)
-        set_cache_version(bump_db_version(db))
+        save_video_rating(video_id, current_user(), request.form)
 
+    except ServiceUnavailable:
+        raise
     except Exception as e:
         return f"An error occurred: {e}", 500
 
@@ -1627,14 +1622,9 @@ def save_play_rating(video_id):
         return "Error: Firestore client not initialized.", 500
 
     try:
-        user = current_user()
-        cache = ensure_musicvideos_cache(db)
-        video_data = cache.get("by_id", {}).get(video_id)
-        rating_data = build_rating_update(video_data, user, request.form)
-        doc_ref = db.collection(COLLECTION_NAME).document(video_id)
-        doc_ref.update({f"ratings.{user.get('rating_key')}": rating_data})
-        apply_rating_to_cache(db, video_id, user, rating_data)
-        set_cache_version(bump_db_version(db))
+        save_video_rating(video_id, current_user(), request.form)
+    except ServiceUnavailable:
+        raise
     except Exception as e:
         return f"An error occurred: {e}", 500
 
@@ -1806,8 +1796,7 @@ def import_playlist():
             title = result.get("title") or ""
             if status == "added":
                 added += 1
-                apply_new_video_to_cache(db, vid, result.get("data"))
-                set_cache_version(result.get("version"))
+                apply_catalog_change(vid, result["version"], new_video=result["data"])
                 yield f"[{idx}/{total}] ✅ Added {vid} {title}\n"
             elif status == "exists":
                 exists += 1
@@ -1867,8 +1856,7 @@ def import_video():
             title = result.get("title") or ""
             if status == "added":
                 added += 1
-                apply_new_video_to_cache(db, vid, result.get("data"))
-                set_cache_version(result.get("version"))
+                apply_catalog_change(vid, result["version"], new_video=result["data"])
                 yield f"[{idx}/{total}] ✅ Added {vid} {title}\n"
             elif status == "exists":
                 exists += 1

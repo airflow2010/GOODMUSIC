@@ -5,7 +5,7 @@ import sys
 
 from google.cloud import firestore
 
-from ingestion import init_firestore_db, bump_db_version
+from ingestion import init_firestore_db, update_catalog_document
 
 COLLECTION_NAME = "musicvideos"
 USERS_COLLECTION = "users"
@@ -139,8 +139,7 @@ def main():
                     if args.dry_run:
                         print(f"[dry-run] update rand for {doc.id}")
                     else:
-                        doc.reference.update(updates)
-                        bump_db_version(db)
+                        update_catalog_document(db, doc.reference, updates)
                     updated_rand += 1
                 skipped += 1
                 continue
@@ -155,8 +154,7 @@ def main():
             if args.dry_run:
                 print(f"[dry-run] update {doc.id}: {list(updates.keys())}")
             else:
-                doc.reference.update(updates)
-                bump_db_version(db)
+                update_catalog_document(db, doc.reference, updates)
             if "rand" in updates:
                 updated_rand += 1
 
