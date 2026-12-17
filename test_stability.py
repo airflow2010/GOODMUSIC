@@ -185,3 +185,74 @@ class CatalogTests(GuiTests):
         batch.set.assert_called_once()
         batch.commit.assert_called_once()
         self.db.collection.return_value.document.return_value.get.assert_not_called()
+
+
+class DeletionTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.user = Mock()
+        self.user.get.return_value.to_dict.return_value = {"rating_key": "custom", "role": "user"}
+        self.videos, self.requests = Mock(), Mock()
+        self.db.collection.side_effect = {
+            "users": Mock(document=Mock(return_value=self.user)),
+            "musicvideos": self.videos,
+            "import_requests": self.requests,
+        }.__getitem__
+        self.target, self.other = Mock(), Mock()
+        self.target.to_dict.return_value = {"ratings": {"custom": {}, "other": {}}}
+        self.other.to_dict.return_value = {"ratings": {"other": {}}}
+        self.stream = self.videos.select.return_value.stream
+        self.stream.return_value = [self.target, self.other]
+        self.requests.where.return_value.select.return_value.stream.return_value = []
+        self.invalidate = self.enterContext(patch.object(self.gui, "invalidate_catalog_cache"))
+        self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", side_effect=AssertionError))
+        self.enterContext(patch.object(self.gui.app.logger, "exception"))
+
+    def test_only_target_field_removed_and_account_deleted_last(self):
+        submitted, reviewed = Mock(), Mock()
+        self.requests.where.return_value.select.return_value.stream.side_effect = [[submitted], [reviewed]]
+        ratings, requests, reviews = Mock(), Mock(), Mock()
+        self.db.batch.side_effect = [ratings, requests, reviews]
+        self.user.delete.side_effect = lambda **kw: reviews.commit.assert_called_once()
+        result = self.gui.delete_user_and_ratings("demo")
+        self.assertEqual(result, {"deleted": True, "ratings_removed": 1})
+        self.videos.select.assert_called_once_with(["ratings.custom"])
+        ratings.update.assert_called_once_with(self.target.reference, {"ratings.custom": self.gui.firestore.DELETE_FIELD})
+        self.bump.assert_called_once_with(self.db, ratings)
+        self.invalidate.assert_called_once()
+        requests.delete.assert_called_once_with(submitted.reference)
+        requests.commit.assert_called_once()
+        reviews.update.assert_called_once_with(reviewed.reference, {"processed_by": self.gui.firestore.DELETE_FIELD})
+        self.user.delete.assert_called_once()
+
+    def test_failed_commit_can_be_retried_without_stale_cache(self):
+        self.bump.side_effect = [RuntimeError("offline"), 42]
+        self.assertFalse(self.gui.delete_user_and_ratings("demo")["deleted"])
+        self.invalidate.assert_not_called()
+        self.user.delete.assert_not_called()
+        self.assertTrue(self.gui.delete_user_and_ratings("demo")["deleted"])
+        self.assertEqual(self.stream.call_count, 2)
+        self.invalidate.assert_called_once()
+
+    def test_partial_batch_failure_keeps_account(self):
+        self.stream.return_value = [self.target] * 401
+        self.bump.side_effect = [10, RuntimeError("offline")]
+        result = self.gui.delete_user_and_ratings("demo")
+        self.assertFalse(result["deleted"])
+        self.assertEqual(result["ratings_removed"], 400)
+        self.invalidate.assert_called_once()
+        self.user.delete.assert_not_called()
+
+    def test_request_cleanup_failure_keeps_account(self):
+        self.stream.return_value = []
+        self.requests.where.return_value.select.return_value.stream.return_value = [Mock()]
+        self.db.batch.return_value.commit.side_effect = RuntimeError("offline")
+        self.assertFalse(self.gui.delete_user_and_ratings("demo")["deleted"])
+        self.user.delete.assert_not_called()
+        self.bump.assert_not_called()
+
+    def test_protected_admin_not_deleted(self):
+        self.user.get.return_value.to_dict.return_value = {"role": "admin"}
+        self.assertFalse(self.gui.delete_user_and_ratings("demo")["deleted"])
+        self.stream.assert_not_called()
+        self.user.delete.assert_not_called()

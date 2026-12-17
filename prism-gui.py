@@ -18,6 +18,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 from authlib.integrations.flask_client import OAuth
 from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
 from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
 import re
@@ -720,46 +721,53 @@ def is_protected_user(user_id: str, user_data: dict, current_user_id: str) -> bo
 
 
 def delete_user_and_ratings(user_id: str) -> dict:
-    if not db:
-        return {"deleted": False, "ratings_removed": 0}
-    user_doc = db.collection(USERS_COLLECTION).document(user_id).get()
-    if not user_doc.exists:
-        return {"deleted": False, "ratings_removed": 0}
-    user_data = user_doc.to_dict() or {}
-    rating_key = user_data.get("rating_key") or rating_key_for_user_id(user_id)
+    """Remove personal data in retryable batches before removing the account."""
+    result = {"deleted": False, "ratings_removed": 0}
+    try:
+        user_ref = db.collection(USERS_COLLECTION).document(user_id)
+        snapshot = user_ref.get()
+        if not snapshot.exists:
+            return result
+        data = snapshot.to_dict() or {}
+        if user_id == ADMIN_USER or data.get("role") == "admin":
+            return result
+        key = data.get("rating_key") or rating_key_for_user_id(user_id)
+        field = f"ratings.{key}"
 
-    batch = db.batch()
-    pending = 0
-    removed = 0
-    cache = ensure_musicvideos_cache(db)
-    videos = cache.get("videos") or []
-    for data in videos:
-        if not data:
-            continue
-        video_id = data.get("video_id")
-        if not video_id:
-            continue
-        ratings = data.get("ratings") or {}
-        if rating_key not in ratings:
-            continue
-        doc_ref = db.collection(COLLECTION_NAME).document(video_id)
-        batch.update(doc_ref, {f"ratings.{rating_key}": firestore.DELETE_FIELD})
-        with CACHE_LOCK:
-            ratings.pop(rating_key, None)
-            data["ratings"] = ratings
-        pending += 1
-        removed += 1
-        if pending >= 400:
+        # Read only this user's field. Finish the stream before issuing writes.
+        videos = db.collection(COLLECTION_NAME).select([field]).stream()
+        refs = [doc.reference for doc in videos
+                if key in ((doc.to_dict() or {}).get("ratings") or {})]
+        for offset in range(0, len(refs), 400):
+            group = refs[offset:offset + 400]
+            batch = db.batch()
+            for ref in group:
+                batch.update(ref, {field: firestore.DELETE_FIELD})
             commit_catalog_batch(db, batch)
             invalidate_catalog_cache()
-            batch = db.batch()
-            pending = 0
-    if pending:
-        commit_catalog_batch(db, batch)
-        invalidate_catalog_cache()
+            result["ratings_removed"] += len(group)
 
-    db.collection(USERS_COLLECTION).document(user_id).delete()
-    return {"deleted": True, "ratings_removed": removed}
+        requests = db.collection(IMPORT_REQUESTS_COLLECTION)
+        for name in ("requested_by", "processed_by"):
+            query = requests.where(filter=FieldFilter(name, "==", user_id)).select([])
+            refs = [doc.reference for doc in query.stream()]
+            for offset in range(0, len(refs), 400):
+                batch = db.batch()
+                for ref in refs[offset:offset + 400]:
+                    if name == "requested_by":
+                        batch.delete(ref)
+                    else:
+                        batch.update(ref, {name: firestore.DELETE_FIELD})
+                batch.commit()
+
+        # Do not delete a user whose record changed during cleanup.
+        user_ref.delete(option=db.write_option(last_update_time=snapshot.update_time))
+        result["deleted"] = True
+    except Exception:
+        app.logger.exception("Account cleanup failed")
+        result["error"] = "Account cleanup incomplete. Please retry."
+    return result
+
 
 def coerce_int(value, default):
     try:
@@ -1497,7 +1505,7 @@ def delete_user():
     if result.get("deleted"):
         msg = f"Deleted {user_id} and removed {result.get('ratings_removed', 0)} rating entries."
     else:
-        msg = f"Failed to delete user {user_id}."
+        msg = result.get("error", f"Failed to delete user {user_id}.")
     return redirect(url_for("admin_mode", user_message=msg))
 
 
@@ -1521,7 +1529,7 @@ def delete_own_account():
         session.clear()
         return redirect(url_for("index"))
 
-    return redirect(url_for("admin_mode", user_message="Failed to delete your account."))
+    return redirect(url_for("admin_mode", user_message=result.get("error", "Failed to delete your account.")))
 
 
 @app.route("/admin/users/purge", methods=["POST"])
@@ -1546,7 +1554,7 @@ def purge_inactive_users():
     deleted = 0
     removed = 0
 
-    for doc in db.collection(USERS_COLLECTION).stream():
+    for doc in list(db.collection(USERS_COLLECTION).stream()):
         data = doc.to_dict() or {}
         if is_protected_user(doc.id, data, user.get("id")):
             continue
@@ -1555,6 +1563,8 @@ def purge_inactive_users():
             continue
         if last_seen <= cutoff:
             result = delete_user_and_ratings(doc.id)
+            if result.get("error"):
+                return redirect(url_for("admin_mode", user_message=result["error"], inactive_days=days))
             if result.get("deleted"):
                 deleted += 1
                 removed += result.get("ratings_removed", 0)
