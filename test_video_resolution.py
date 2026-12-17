@@ -1,17 +1,16 @@
 """Offline regression tests for video resolution ingestion, migration and play mode."""
 
-import importlib
 import json
-import os
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import requests
 from bs4 import BeautifulSoup
 
 import backfill_resolutions
 import ingestion
+from test_support import GuiTests, video_cache
 from video_resolution import fetch_resolution, max_resolution
 
 
@@ -143,27 +142,9 @@ class ResolutionTests(unittest.TestCase):
         bump.assert_called_once_with(db, db.batch.return_value)
 
 
-def load_test_gui():
-    exists = os.path.exists
-
-    def without_credentials(path):
-        return Path(path).name not in ("cookies.txt", ingestion.CLIENT_SECRETS_FILE) and exists(path)
-
-    with (
-        patch.dict(os.environ, ADMIN_USER="tester", ADMIN_PASSWORD="test", FLASK_SECRET_KEY="test"),
-        patch("ingestion.init_firestore_db", return_value=MagicMock(project=None)),
-        patch("subprocess.run", return_value=Mock(stdout="v22.0.0")),
-        patch("os.path.exists", side_effect=without_credentials),
-    ):
-        return importlib.import_module("prism-gui")
-
-
-class PlayTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.gui = load_test_gui()
-
+class PlayTests(GuiTests):
     def setUp(self):
+        super().setUp()
         self.client = self.gui.app.test_client()
         self.videos = [
             {"video_id": "unknown"},
@@ -171,7 +152,7 @@ class PlayTests(unittest.TestCase):
             {"video_id": "uhd", "youtube_max_resolution": 2160, "genre": "Rock"},
             {"video_id": "8k", "youtube_max_resolution": 4320, "genre": "Pop"},
         ]
-        cache = {"videos": self.videos, "by_id": {v["video_id"]: v for v in self.videos}}
+        cache = video_cache(self.videos)
         self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", return_value=cache))
         self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={
             "id": "test", "rating_key": "test", "role": "admin",

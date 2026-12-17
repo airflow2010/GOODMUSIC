@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import ingestion
 import migrate_ratings
+from test_support import GuiTests
 
 
 class MigrationTests(unittest.TestCase):
@@ -45,17 +46,6 @@ class MigrationTests(unittest.TestCase):
         data = self.bump.call_args.args[2]
         self.assertIn("rand", data)
         self.assertEqual(data["ratings.custom"]["rated_at"], 1)
-
-
-class GuiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from test_video_resolution import load_test_gui
-        cls.gui = load_test_gui()
-
-    def setUp(self):
-        self.db = self.enterContext(patch.object(self.gui, "db"))
-        self.bump = self.enterContext(patch.object(self.gui, "commit_catalog_batch"))
 
 
 class AuthenticationTests(GuiTests):

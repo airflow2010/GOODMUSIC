@@ -2,12 +2,13 @@
 
 import os
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_video_resolution import load_test_gui
+from test_support import load_test_gui, video_cache
 
 
 def run(browser, width):
@@ -26,10 +27,18 @@ def run(browser, width):
         {"video_id": name, "youtube_max_resolution": quality, "genre": "Pop", "artist": name}
         for name, quality in (("hd", 1080), ("uhd", 2160), ("8k", 4320))
     ]
-    cache = {"videos": videos, "by_id": {v["video_id"]: v for v in videos}}
+    cache = video_cache(videos)
     client = gui.app.test_client()
     errors, exported, saves = [], [], []
     origin = "https://prism.test"
+
+    def capture(name):
+        directory = os.getenv("SCREENSHOT_DIR")
+        if directory:
+            path = Path(directory) / f"{width}-{name}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            page.mouse.move(0, 0)
+            page.screenshot(path=path, full_page=True, animations="disabled")
 
     def handle(route):
         req = route.request
@@ -87,6 +96,8 @@ def run(browser, width):
             route.fulfill(status=response.status_code, headers=headers, body=response.data)
 
     with ExitStack() as cleanup:
+        cleanup.enter_context(patch.object(gui.random, "choice", side_effect=lambda values: values[0]))
+        cleanup.enter_context(patch.object(gui.time, "perf_counter", return_value=1.0))
         for key, value in {
             "GOOGLE_AUTH_ENABLED": True, "GOOGLE_CLIENT_ID": "offline", "google": google,
             "ADMIN_USER": "test@example.com", "db": db, "ensure_musicvideos_cache": Mock(return_value=cache),
@@ -100,8 +111,10 @@ def run(browser, width):
         page.on("console", lambda msg: errors.append(msg.text) if "Content Security Policy" in msg.text else None)
         page.route("**/*", handle)
         page.goto(origin)
+        capture("login")
         page.get_by_text("Continue with Google").click()
         expect(page.locator("#rating_music")).to_be_visible()
+        capture("rate")
         page.locator("#rating_music").select_option("5")
         page.locator("form button[type=submit]").click()
         expect(page.locator("#rating_music")).to_have_value("3")
@@ -113,6 +126,7 @@ def run(browser, width):
         page.get_by_text("Apply", exact=True).click()
         expect(page.locator("#selected_video_id option")).to_have_count(3)
         page.wait_for_function("() => player && player.node && player.video")
+        capture("play")
         page.evaluate("window.original = player")
         for message in ["Could not save", "Could not save", "Saved"]:
             button = page.locator("#rating-form .save-button")
@@ -128,10 +142,13 @@ def run(browser, width):
         page.click("#yt-export-btn")
         expect(page.locator("#export-status")).to_contain_text("Added: 2")
         assert sorted(exported) == ["8k", "uhd"]
+        capture("export")
         page.locator(".nav-select").select_option("/admin")
         page.wait_for_url("**/admin")
+        capture("admin")
         page.get_by_text("load complete database into table").click()
         expect(page.locator("tbody tr")).to_have_count(3)
+        capture("database")
         page.go_back()
         page.get_by_text("Log out", exact=True).click()
         expect(page.get_by_text("Continue with Google")).to_be_visible()

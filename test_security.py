@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import ingestion
-from test_stability import GuiTests
+from test_support import GuiTests
 
 
 class DeploymentTests(unittest.TestCase):
