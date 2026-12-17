@@ -1,9 +1,14 @@
 """Offline regression tests for deployment and application security."""
 
 import unittest
+import json
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import ingestion
 from test_stability import GuiTests
 
 
@@ -216,3 +221,76 @@ class ErrorTests(GuiTests):
             user.return_value = {"role": "admin"}
             self.assertIn("link", self.gui.extract_index_error_info(error))
             self.assertNotIn("raw", self.gui.extract_index_error_info(error))
+
+
+class CredentialTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(folder, "token.json")
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("K_SERVICE", None)
+        self.enterContext(patch.object(ingestion, "_cloud_credentials", None))
+        self.build = self.enterContext(patch.object(ingestion, "build"))
+        self.secret = self.enterContext(patch.object(ingestion, "get_gcp_secret"))
+        self.enterContext(patch.object(ingestion, "resolve_project_id", return_value="offline"))
+        self.refresh = self.enterContext(patch.object(ingestion.Credentials, "refresh", autospec=True))
+        self.creds = ingestion.Credentials("access", refresh_token="refresh", client_id="id", client_secret="secret")
+        self.creds.expiry = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
+
+    def test_roundtrip_restrictive_permissions_and_atomic_failure(self):
+        ingestion.save_youtube_token(self.creds, self.path)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        ingestion.get_youtube_service(self.path)
+        self.assertEqual(self.build.call_args.kwargs["credentials"].token, "access")
+        self.refresh.assert_not_called()
+        self.creds.token = "new"
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
+            ingestion.save_youtube_token(self.creds, self.path)
+        self.assertEqual(json.loads(self.path.read_text())["token"], "access")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        self.secret.assert_not_called()
+
+    def test_missing_corrupt_or_revoked_token_fails_closed(self):
+        for data in ("", "broken", "{}", "[]"):
+            self.path.write_text(data)
+            self.assertIsNone(ingestion.get_youtube_service(self.path))
+        self.creds.expiry = None
+        ingestion.save_youtube_token(self.creds, self.path)
+        self.refresh.side_effect = ValueError()
+        self.assertIsNone(ingestion.get_youtube_service(self.path))
+        self.build.assert_not_called()
+        self.secret.assert_not_called()
+
+    def test_cloud_refresh_once_across_threads_and_no_disk_write(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def refresh(creds, request):
+            creds.token = "renewed"
+            creds.expiry = self.creds.expiry
+
+        os.environ["K_SERVICE"] = "test"
+        self.secret.return_value = self.creds.to_json(strip=["expiry"])
+        self.refresh.side_effect = refresh
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(ingestion.get_youtube_service, [self.path] * 8))
+        self.secret.assert_called_once_with("YOUTUBE_TOKEN_JSON", "offline")
+        self.refresh.assert_called_once()
+        self.assertEqual(self.build.call_count, 8)
+        self.assertFalse(self.path.exists())
+
+    def test_explicit_migration_keeps_original_and_refuses_overwrite(self):
+        import pickle
+        import youtube_credentials
+        source = self.path.with_suffix(".pickle")
+        original = pickle.dumps(self.creds)
+        source.write_bytes(original)
+        with patch("sys.argv", ["tool", "--trusted-pickle", str(source)]), \
+                patch.object(youtube_credentials, "TOKEN_FILE", self.path), \
+                patch.object(youtube_credentials, "save_youtube_token",
+                             side_effect=lambda creds: ingestion.save_youtube_token(creds, self.path)):
+            youtube_credentials.main()
+            with self.assertRaises(SystemExit):
+                youtube_credentials.main()
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(json.loads(self.path.read_text())["refresh_token"], "refresh")
+        self.secret.assert_not_called()

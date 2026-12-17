@@ -1,9 +1,8 @@
 import os
-import pickle
+import threading
 import shutil
 import time
 import json
-import base64
 import random
 import tempfile
 from contextlib import contextmanager
@@ -14,7 +13,7 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 import google.auth
 from google.api_core.exceptions import AlreadyExists
-from google.auth.exceptions import RefreshError
+from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from google.cloud import firestore
 from google.cloud import secretmanager
@@ -31,7 +30,9 @@ from video_resolution import fetch_resolution, max_resolution
 load_dotenv()
 
 COLLECTION_NAME = "musicvideos"
-TOKEN_FILE = "token.pickle"
+TOKEN_FILE = "token.json"
+TOKEN_LOCK = threading.Lock()
+_cloud_credentials = None
 CLIENT_SECRETS_FILE = "client_secret.json"
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube"]
 APP_STATE_COLLECTION = "app_state"
@@ -100,50 +101,6 @@ def get_gcp_secret(secret_id: str, project_id: str, version_id: str = "latest") 
     except Exception as e:
         print(f"⚠️  Could not fetch secret '{secret_id}': {type(e).__name__}")
         return None
-
-def _version_sort_key(version) -> tuple[int, int]:
-    create_time = getattr(version, "create_time", None)
-    if create_time and hasattr(create_time, "seconds"):
-        return (int(create_time.seconds), int(getattr(create_time, "nanos", 0)))
-    return (0, 0)
-
-def prune_gcp_secret_versions(client, parent: str, keep_latest: int = 1) -> None:
-    if keep_latest < 1:
-        keep_latest = 1
-    versions = list(client.list_secret_versions(request={"parent": parent}))
-    candidates = [
-        version
-        for version in versions
-        if version.state != secretmanager.SecretVersion.State.DESTROYED
-    ]
-    if len(candidates) <= keep_latest:
-        return
-    candidates.sort(key=_version_sort_key, reverse=True)
-    for version in candidates[keep_latest:]:
-        client.destroy_secret_version(request={"name": version.name})
-
-def update_gcp_secret(
-    secret_id: str,
-    project_id: str,
-    content_str: str,
-    destroy_old_versions: bool = False,
-    keep_latest: int = 1,
-) -> bool:
-    """Adds a new version to the specified secret in Google Cloud Secret Manager."""
-    try:
-        client = secretmanager.SecretManagerServiceClient()
-        parent = f"projects/{project_id}/secrets/{secret_id}"
-        payload = {"data": content_str.encode("UTF-8")}
-        client.add_secret_version(request={"parent": parent, "payload": payload})
-    except Exception as e:
-        print(f"⚠️  Could not update secret '{secret_id}': {type(e).__name__}")
-        return False
-    if destroy_old_versions:
-        try:
-            prune_gcp_secret_versions(client, parent, keep_latest=keep_latest)
-        except Exception as e:
-            print(f"Warning: Could not prune secret versions for '{secret_id}': {type(e).__name__}")
-    return True
 
 def init_ai_model(project_id: Optional[str] = None, location: str = "europe-west4", credentials=None):
     """Initializes and returns the GenAI client using API Key (Env or Secret Manager)."""
@@ -236,82 +193,59 @@ def parse_datetime(value: str | None) -> datetime | None:
         return None
 
 
-def get_youtube_service(token_file: str = TOKEN_FILE, client_secrets_file: str = CLIENT_SECRETS_FILE):
-    """Gets an authenticated YouTube service using the local token file."""
-    creds = None
-    secret_name = "YOUTUBE_TOKEN_PICKLE"
-    project_id = None
-    
-    # 1. Try to load from local file
-    creds = None
-    if os.path.exists(token_file):
-        with open(token_file, "rb") as token:
-            creds = pickle.load(token)
+def parse_youtube_token(payload):
+    data = json.loads(payload)
+    required = ("refresh_token", "client_id", "client_secret")
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in required):
+        raise ValueError("Incomplete YouTube credentials.")
+    return Credentials.from_authorized_user_info(data, scopes=YOUTUBE_SCOPES)
 
-    # 2. If no local file, try to load from Secret Manager (Cloud Context)
-    if not creds:
-        project_id = resolve_project_id()
-        if project_id:
-            secret_data = get_gcp_secret(secret_name, project_id)
-            if secret_data:
-                try:
-                    decoded = base64.b64decode(secret_data)
-                    creds = pickle.loads(decoded)
-                    # Save locally so we don't hit the API on every function call
-                    with open(token_file, "wb") as token:
-                        pickle.dump(creds, token)
-                except Exception as e:
-                    print(f"⚠️  Error loading credentials from secret: {type(e).__name__}")
 
-    # 3. Refresh or Login if needed
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
+def save_youtube_token(creds, token_file=TOKEN_FILE):
+    """Validate before replacing the previous file. mkstemp uses mode 0600."""
+    payload = creds.to_json()
+    parse_youtube_token(payload)
+    target = Path(token_file)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".youtube-token-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def get_youtube_service(token_file=TOKEN_FILE):
+    """Read JSON only. Interactive authorization is a separate local operation."""
+    global _cloud_credentials
+    cloud = "K_SERVICE" in os.environ
+    try:
+        with TOKEN_LOCK:
+            if cloud:
+                creds = _cloud_credentials
+                if creds is None:
+                    project = resolve_project_id()
+                    payload = get_gcp_secret("YOUTUBE_TOKEN_JSON", project) if project else None
+                    if not payload:
+                        return None
+                    creds = parse_youtube_token(payload)
+            else:
+                creds = parse_youtube_token(Path(token_file).read_text(encoding="utf-8"))
+            if not creds.valid:
                 creds.refresh(Request())
-            except Exception as e:
-                print(f"⚠️  Token refresh failed: {type(e).__name__}. Initiating new login...")
-                creds = None
-
-        if not creds:
-            if not os.path.exists(client_secrets_file):
-                # Try fetching from Secret Manager
-                print(f"ℹ️  '{client_secrets_file}' not found. Checking Secret Manager for 'CLIENT_SECRET_JSON'...")
-                project_id = project_id or resolve_project_id()
-                secret_content = get_gcp_secret("CLIENT_SECRET_JSON", project_id) if project_id else None
-                
-                if secret_content:
-                    # Write to temp file because InstalledAppFlow expects a file
-                    with open(client_secrets_file, "w") as f:
-                        f.write(secret_content)
-                else:
-                    print(f"⚠️  Client secrets file '{client_secrets_file}' not found and secret 'CLIENT_SECRET_JSON' could not be retrieved.")
+                if not creds.valid:
                     return None
-            from google_auth_oauthlib.flow import InstalledAppFlow
-
-            try:
-                flow = InstalledAppFlow.from_client_secrets_file(client_secrets_file, YOUTUBE_SCOPES)
-                # For 'Web' client IDs, we must use a fixed port that matches the 
-                # "Authorized redirect URIs" in the Google Cloud Console.
-                # Ensure 'http://localhost:8080/' is added to your Console.
-                print("ℹ️  Launching auth server. Ensure 'http://localhost:8080/' is in your Authorized Redirect URIs.")
-                creds = flow.run_local_server(port=8080)
-            except Exception as e:
-                print(f"⚠️  Interactive login failed: {type(e).__name__}")
-                return None
-        
-        # 4. Save valid credentials (Local File + Secret Manager)
-        with open(token_file, "wb") as token:
-            pickle.dump(creds, token)
-        
-        # If we have a project ID and just generated/refreshed a token, upload it.
-        # We check for InstalledAppFlow usage implicitly or just upload on any save to be safe.
-        project_id = project_id or resolve_project_id()
-        if project_id:
-            print(f"🔄 Syncing new token to Secret Manager ({secret_name})...")
-            b64_creds = base64.b64encode(pickle.dumps(creds)).decode()
-            update_gcp_secret(secret_name, project_id, b64_creds, destroy_old_versions=True)
-
-    return build("youtube", "v3", credentials=creds)
+                if not cloud:
+                    save_youtube_token(creds, token_file)
+            if cloud:
+                _cloud_credentials = creds
+        # The HTTP transport is per caller. Never share it across worker threads.
+        return build("youtube", "v3", credentials=creds)
+    except Exception as exc:
+        print(f"YouTube credentials unavailable ({type(exc).__name__}).")
+        return None
 
 
 def fetch_playlist_video_ids(yt, playlist_id: str) -> List[str]:

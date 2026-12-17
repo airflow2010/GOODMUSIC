@@ -11,6 +11,8 @@ __pycache__/
 cookies.txt
 client_secret.json
 token.pickle
+token.json
+.youtube-token-*
 .env
 
 # Virtual Environment

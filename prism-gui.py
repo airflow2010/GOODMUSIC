@@ -1726,7 +1726,7 @@ def export_playlist():
         if "quotaExceeded" in str(e):
             error_msg = "YouTube API quota exceeded."
         elif e.resp.status == 403 and "insufficientPermissions" in str(e):
-            error_msg = "Error: Insufficient permissions. Please delete token.pickle and re-run scrape_to_firestore.py locally."
+            error_msg = "Error: Insufficient permissions. Check your YouTube authorization."
         else:
             error_msg = "YouTube request failed."
     except Exception as e:
@@ -1752,7 +1752,7 @@ def import_playlist():
     def generate():
         yt = ingestion_get_youtube_service()
         if not yt:
-            yield "❌ YouTube API not connected. Run the scrape script locally once to generate token.pickle.\n"
+            yield "❌ YouTube API not connected.\n"
             return
 
         yield f"📥 Fetching playlist {playlist_id}...\n"
@@ -1820,7 +1820,7 @@ def import_video():
     def generate():
         yt = ingestion_get_youtube_service()
         if not yt:
-            yield "❌ YouTube API not connected. Run the scrape script locally once to generate token.pickle.\n"
+            yield "❌ YouTube API not connected.\n"
             return
 
         total = len(ids)

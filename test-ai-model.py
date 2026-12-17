@@ -1,10 +1,8 @@
 import argparse
 import json
 import os
-import pickle
 import sys
 import time, concurrent.futures
-from datetime import datetime, timezone
 from typing import Optional, List
 
 # --- GOOGLE GENAI SDK ---
@@ -14,24 +12,7 @@ from google.genai import types
 # --- PYDANTIC (For Structured Outputs) ---
 from pydantic import BaseModel, Field
 
-# --- YOUTUBE & AUTH ---
-import google.auth
-from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
-
-# --- ADDED: SECRET MANAGER & DOTENV ---
-from google.cloud import secretmanager
-import google.auth.exceptions
-from dotenv import load_dotenv
-
-# Load environment variables immediately
-load_dotenv()
-
-from ingestion import download_audio_for_analysis
-
-TOKEN_FILE = "token.pickle"
-CLIENT_SECRETS_FILE = "client_secret.json"
-YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube"]
+from ingestion import download_audio_for_analysis, get_gcp_secret, get_video_metadata, get_youtube_service
 
 AI_MODELS = [
     "gemini-3.5-flash",
@@ -55,90 +36,6 @@ class MusicAnalysis(BaseModel):
     remarks: str = Field(description="Short reasoning (1-2 sentences) for the classification.")
     artist: str = Field(description="The name of the artist, or empty string if unknown.")
     track: str = Field(description="The name of the track, or empty string if unknown.")
-
-# ---------------------------------------------------------------------------
-#  HELPER FUNCTIONS (YouTube, Audio, Time)
-# ---------------------------------------------------------------------------
-
-# --- ADDED: SECRET MANAGER HELPER ---
-def get_gcp_secret(secret_id: str, project_id: str, version_id: str = "latest") -> Optional[str]:
-    """
-    Fetches a secret from Google Cloud Secret Manager.
-    Requires 'Secret Manager Secret Accessor' role.
-    """
-    try:
-        client = secretmanager.SecretManagerServiceClient()
-        name = f"projects/{project_id}/secrets/{secret_id}/versions/{version_id}"
-        response = client.access_secret_version(request={"name": name})
-        return response.payload.data.decode("UTF-8")
-    except Exception as e:
-        print(f"⚠️  Could not fetch secret '{secret_id}': {e}")
-        return None
-
-def parse_datetime(value: str | None) -> datetime | None:
-    """Parse various ISO-ish date strings into timezone-aware datetimes."""
-    if not value:
-        return None
-    try:
-        clean = value.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(clean)
-        if not dt.tzinfo:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except Exception:
-        return None
-
-def get_youtube_service(token_file: str = TOKEN_FILE, client_secrets_file: str = CLIENT_SECRETS_FILE):
-    """Gets an authenticated YouTube service using the local token file."""
-    creds = None
-    if os.path.exists(token_file):
-        with open(token_file, "rb") as token:
-            creds = pickle.load(token)
-
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                with open(token_file, "wb") as token:
-                    pickle.dump(creds, token)
-            except Exception:
-                return None
-        else:
-            if not os.path.exists(client_secrets_file):
-                return None
-            from google_auth_oauthlib.flow import InstalledAppFlow
-
-            try:
-                flow = InstalledAppFlow.from_client_secrets_file(client_secrets_file, YOUTUBE_SCOPES)
-                creds = flow.run_local_server(port=0)
-                with open(token_file, "wb") as token:
-                    pickle.dump(creds, token)
-            except Exception:
-                return None
-
-    return build("youtube", "v3", credentials=creds)
-
-def get_video_metadata(youtube, video_id: str) -> tuple[str, str, datetime | None] | None:
-    """Fetches video title, description and upload date from YouTube API."""
-    if not youtube:
-        return "", "", None
-    try:
-        response = youtube.videos().list(part="snippet,status", id=video_id).execute()
-        if "items" in response and len(response["items"]) > 0:
-            item = response["items"][0]
-            status = item.get("status", {})
-            if status.get("privacyStatus") == "private":
-                return None
-
-            snippet = item.get("snippet", {})
-            title = snippet.get("title", "")
-            description = snippet.get("description", "")
-            uploaded_at = parse_datetime(snippet.get("publishedAt"))
-            return title, description, uploaded_at
-        else:
-            return None
-    except Exception:
-        return "", "", None
 
 # ---------------------------------------------------------------------------
 #  AI LOGIC (Updated for Structured Outputs)
@@ -383,7 +280,7 @@ def main():
     youtube = get_youtube_service()
     if not youtube:
         print("❌ YouTube API not available. Aborting test.")
-        print("   Please run `rm token.pickle` and re-run the script to re-authenticate.")
+        print("   Check local credentials with `python youtube_credentials.py --check`.")
         sys.exit(1)
 
     title = ""

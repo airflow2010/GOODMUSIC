@@ -1138,7 +1138,7 @@ def main():
     youtube = get_youtube_service()
     if not youtube:
         print("❌ Could not authenticate with YouTube API. Aborting scraper.")
-        print("   Please run `rm token.pickle` and re-run the script to re-authenticate.")
+        print("   Check local credentials with `python youtube_credentials.py --check`.")
         sys.exit(1)
 
     if mode == "url":

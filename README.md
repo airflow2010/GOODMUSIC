@@ -81,7 +81,7 @@ Due to the nature of this project several configuration steps are needed. Here i
 | ADMIN_USER           | admin email (used for Google login admin and legacy basic auth username) | .env | Secret Manager |
 | ADMIN_PASSWORD       | env-var with your admin password (legacy basic auth)          | .env         | Secret Manager |
 | `client_secret.json` | file which identifies your software project (prism) against other apps (like YouTube) | project-root | Secret Manager |
-| `token.pickle`       | file which contains user credentials (access token and refresh token) used by server-side YouTube API calls (ingestion/import) | project-root | Secret Manager |
+| `token.json`       | file which contains user credentials (access token and refresh token) used by server-side YouTube API calls (ingestion/import) | project-root | Secret Manager |
 | GEMINI_API_KEY       | env-var with your API-key for Google Gemini                  | .env         | Secret Manager |
 | FLASK_SECRET_KEY     | env-var with a random, stable value used to sign sessions    | .env         | Secret Manager |
 
@@ -109,12 +109,14 @@ You must create credentials for our app to authenticate against the YouTube API:
    1. http://localhost:8080
    2. https://<YOUR-CLOUD-RUN-URL>
 
-Regarding token.pickle, this file contains our credentials to authenticate our individual user (not the app) against the YouTube API. It is created during the first call of server-side functions which call this API - like scraping and importing new videos. A browser window will pop up and you have to acknowledge access of our app to your YouTube-account.
+#### YouTube credentials for server-side imports
 
-1. In the running app, import new videos in the "admin"-section.
-2. A browser windows will pop up and ask for confirmation of access to your YouTube account.
-3. Acknowledge and `token.pickle` will be created.
-4. The token.pickle will then be automatically uploaded into the cloud into the Secret Manager, so next time you'll run the application from cloud it will be available there and you can use all functions that need server-side YouTube API access (ingestion, playlist import) there
+Run these commands only on your workstation. The web app never starts an OAuth server.
+
+1. For migration from a **trusted local file you created yourself**, run `python youtube_credentials.py --trusted-pickle token.pickle`. Loading an untrusted pickle can execute code. If the origin is uncertain or no old token exists, use `python youtube_credentials.py --authorize` with `client_secret.json` and port 8080 available.
+2. Run `python youtube_credentials.py --check` and confirm the channel ID. The check contacts YouTube. Keep `token.json` private. Local refreshes replace it atomically.
+3. Before deploying a revision that needs server-side YouTube access, provision `YOUTUBE_TOKEN_JSON` in the intended project as described below. Publish changes explicitly with `gcloud secrets versions add YOUTUBE_TOKEN_JSON --data-file=token.json`. Cloud Run reads the secret at first use and refreshes access tokens in memory. Start a new revision after rotating credentials.
+4. Keep the old local file and `YOUTUBE_TOKEN_PICKLE` for rollback to the previous revision. The new app never loads them. If migrating an existing installation, verify the channel and a read-only listing before retiring any prior version.
 
 Firestore database is somewhat limited in queries which it can directly fulfill. For cases where we need more complex queries, it is needed to (auto) populate an index query. This only has to be done once.
 
@@ -154,7 +156,7 @@ To secure the Flask UI in Cloud Run without exposing credentials in deployment c
 2. Create secrets we need for our app:
 
    ```bash
-   gcloud secrets create YOUTUBE_TOKEN_PICKLE --replication-policy="automatic"
+   gcloud secrets create YOUTUBE_TOKEN_JSON --replication-policy="automatic"
    printf "your-api-key" | gcloud secrets create GEMINI_API_KEY --data-file=-
    printf "admin-email" | gcloud secrets create ADMIN_USER --data-file=-
    printf "your-password" | gcloud secrets create ADMIN_PASSWORD --data-file=-
@@ -164,26 +166,14 @@ To secure the Flask UI in Cloud Run without exposing credentials in deployment c
 3. You also have to upload OAuth client file you created earlier to Secret Manager with this command:
    `gcloud secrets create CLIENT_SECRET_JSON --data-file=client_secret.json`
 
-4. Grant the Compute Engine default service account access to the secrets (replace `<PROJECT_ID>` with your project number and <SERVICE_ACCOUNT_EMAIL> with the service account email):
+4. Grant the Cloud Run runtime service account read access separately for each secret it uses. Keep publication permissions with the operator. The runtime needs no version creation or deletion permissions.
 
    ```bash
-   # Project-wide read access to all secrets
-   gcloud projects add-iam-policy-binding <PROJECT_ID> \
-     --member="serviceAccount:<SERVICE_ACCOUNT_EMAIL>" \
-     --role="roles/secretmanager.secretAccessor"
-   
-   # Write access only for YOUTUBE_TOKEN_PICKLE
-   gcloud secrets add-iam-policy-binding YOUTUBE_TOKEN_PICKLE \
-     --member="serviceAccount:<SERVICE_ACCOUNT_EMAIL>" \
-     --role="roles/secretmanager.secretVersionAdder"
-
-   # Optional: allow pruning old token versions (destroys prior versions)
-   gcloud secrets add-iam-policy-binding YOUTUBE_TOKEN_PICKLE \
-     --member="serviceAccount:<SERVICE_ACCOUNT_EMAIL>" \
-     --role="roles/secretmanager.secretVersionManager"
+   for name in ADMIN_USER ADMIN_PASSWORD FLASK_SECRET_KEY CLIENT_SECRET_JSON GEMINI_API_KEY YOUTUBE_TOKEN_JSON
+   do
+     gcloud secrets add-iam-policy-binding "$name" --member="serviceAccount:<SERVICE_ACCOUNT_EMAIL>" --role="roles/secretmanager.secretAccessor"
+   done
    ```
-
-   If you prefer, you edit those changes also in the [Google Cloud Console](https://console.cloud.google.com/) under IAM & admin/IAM/Grant access.
 
 ### Google Cloud Services
 
@@ -367,7 +357,7 @@ You will get a dynamic URL which you can then use to access the app. You can map
 ## Operational tips
 
 - Quotas: YouTube inserts and playlist creation consume quota; the playlist script stops and cleans up on `quotaExceeded`.
-- Tokens: remove `token.pickle` to force a new YouTube OAuth flow.
+- Tokens: use the local YouTube credential tool described above. Keep any backup outside the repository.
 - Firestore indexes: filtering in the UI may require composite indexes if you add more complex queries; current filters use simple field filters.
 
 ## Troubleshooting
