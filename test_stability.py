@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import ingestion
 import migrate_ratings
+import ratings
 from test_support import GuiTests
 
 
@@ -46,6 +47,44 @@ class MigrationTests(unittest.TestCase):
         data = self.bump.call_args.args[2]
         self.assertIn("rand", data)
         self.assertEqual(data["ratings.custom"]["rated_at"], 1)
+
+    def test_legacy_migration_matches_admin_view_and_preserves_manual_choice(self):
+        self.user.get.return_value.to_dict.return_value = {"rating_key": "custom"}
+        data = {"date_rated": 1, "genre": "Pop", "favorite": True}
+        self.video.to_dict.return_value = data
+        self.migrate()
+        saved = self.bump.call_args.args[2]["ratings.custom"]
+        admin = {"role": "admin", "rating_key": "custom"}
+        self.assertEqual(saved, dict(ratings.extract_user_rating(data, admin),
+                                     updated_at=migrate_ratings.firestore.SERVER_TIMESTAMP))
+        self.assertEqual(ratings.extract_user_rating(data, {"role": "user"}), {})
+        self.bump.reset_mock()
+        data.update(genre="Jazz", ratings={"custom": saved})
+        self.migrate()
+        self.bump.assert_not_called()
+        self.assertEqual(ratings.effective_genre(data, ratings.extract_user_rating(data, admin)), "Pop")
+
+
+class FilterTests(unittest.TestCase):
+    def test_filters_use_approved_genre_and_keep_choices_from_other_videos(self):
+        from werkzeug.datastructures import MultiDict
+
+        filters = ratings.play_filters(MultiDict({"genre_filter": "Pop", "four_k_only": "true"}), False)
+        genres = {"Unknown", "Rock"}
+        videos = [{"genre": "Rock", "youtube_max_resolution": quality,
+                   "ratings": {"key": {"genre_override": genre, "rated_at": 1}}}
+                  for quality, genre in [(1080, "Jazz"), (2160, "Pop"), (4320, "Soul")]]
+        with patch.object(ratings, "extract_user_rating", wraps=ratings.extract_user_rating) as extract:
+            matches = ratings.filter_videos(videos, filters, {"rating_key": "key"}, genres)
+            self.assertEqual(extract.call_count, len(videos))
+        self.assertEqual([v["genre"] for v in matches], ["Pop"])
+        self.assertEqual(ratings.sorted_genres(genres), ["Jazz", "Pop", "Rock", "Soul"])
+        self.assertEqual(videos[1]["genre"], "Rock")
+
+    def test_redirect_whitelists_hidden_filters_and_preserves_false(self):
+        self.assertEqual(ratings.play_filter_redirect({
+            "exclude_rejected_hidden": "false", "four_k_only_hidden": "true", "next_hidden": "/admin",
+        }), {"exclude_rejected": "false", "four_k_only": "true"})
 
 
 class AuthenticationTests(GuiTests):

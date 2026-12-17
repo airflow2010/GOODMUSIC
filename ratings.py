@@ -1,7 +1,6 @@
 """User-specific video ratings and playback filters."""
 
 import base64
-from typing import Optional
 
 from google.cloud import firestore
 from werkzeug.exceptions import BadRequest, NotFound
@@ -28,14 +27,28 @@ def rating_key_for_user_id(user_id: str) -> str:
     return token or "user"
 
 
-def collect_genres_for_user(videos: list, user: dict, base_genres: Optional[set] = None) -> list:
-    unique_genres = set(base_genres or [])
-    for video_data in videos:
-        rating = extract_user_rating(video_data, user)
-        if rating.get("genre_override"):
-            unique_genres.add(rating.get("genre_override"))
-    unique_genres.discard("Unknown")
-    return sorted(unique_genres)
+def effective_genre(video: dict, rating: dict):
+    return rating.get("genre_override") or video.get("genre")
+
+
+def genre_differs(approved: str, predicted: str) -> bool:
+    """Only the visual indicator ignores case and surrounding spaces."""
+    return bool(approved.strip()) and approved.strip().casefold() != predicted.strip().casefold()
+
+
+def iter_user_ratings(videos, user, genres=None):
+    """Collect dropdown choices before applying filters, including excluded videos."""
+    for video in videos:
+        if not video:
+            continue
+        rating = extract_user_rating(video, user)
+        if genres is not None and rating.get("genre_override"):
+            genres.add(rating["genre_override"])
+        yield video, rating
+
+
+def sorted_genres(genres: set) -> list:
+    return sorted(genres - {"Unknown"})
 
 
 def coerce_int(value, default):
@@ -68,8 +81,7 @@ def extract_user_rating(video_data: dict, user: dict) -> dict:
     return rating
 
 
-def merge_user_rating(video_data: dict, user: dict) -> dict:
-    rating = extract_user_rating(video_data, user)
+def merge_user_rating(video_data: dict, rating: dict) -> dict:
     merged = dict(video_data or {})
     merged["rating_music"] = coerce_int(rating.get("rating_music", 3), 3)
     merged["rating_video"] = coerce_int(rating.get("rating_video", 3), 3)
@@ -78,7 +90,7 @@ def merge_user_rating(video_data: dict, user: dict) -> dict:
     merged["date_rated"] = rating.get("rated_at")
     merged["genre_ai"] = video_data.get("genre") if video_data else None
     merged["genre_override"] = rating.get("genre_override")
-    merged["genre"] = rating.get("genre_override") or (video_data or {}).get("genre")
+    merged["genre"] = effective_genre(video_data, rating)
     return merged
 
 
@@ -126,36 +138,31 @@ def play_filters(source, is_form):
     }
 
 
-def filter_videos(videos, filters, user):
-    candidate_videos = []
-    for video_data in videos:
-        if not video_data:
-            continue
-        if filters.get("four_k_only") and coerce_int(video_data.get("youtube_max_resolution"), 0) < 2160:
-            continue
-        rating = extract_user_rating(video_data, user)
-        rated_at = rating.get("rated_at")
-        rating_music = coerce_int(rating.get("rating_music", 3), 3)
-        rating_video = coerce_int(rating.get("rating_video", 3), 3)
-        favorite = bool(rating.get("favorite", False))
-        rejected = bool(rating.get("rejected", False))
-        effective_genre = rating.get("genre_override") or video_data.get("genre")
+def play_filter_redirect(form) -> dict:
+    keys = ("min_rating_music", "min_rating_video", "genre_filter", "favorite_only",
+            "four_k_only", "include_unrated", "exclude_rejected")
+    return {key: form[f"{key}_hidden"] for key in keys if f"{key}_hidden" in form}
 
-        if filters["exclude_rejected"] and rejected:
-            continue
-        if filters["favorite_only"] and not favorite:
-            continue
-        if filters["genre_filter"] != "All" and effective_genre != filters["genre_filter"]:
-            continue
 
-        if rated_at:
-            if rating_music < filters["min_rating_music"]:
+def filter_videos(videos, filters, user, genres=None) -> list:
+    candidates = []
+    for video, rating in iter_user_ratings(videos, user, genres):
+        if filters.get("four_k_only") and coerce_int(video.get("youtube_max_resolution"), 0) < 2160:
+            continue
+        if filters["exclude_rejected"] and rating.get("rejected"):
+            continue
+        if filters["favorite_only"] and not rating.get("favorite"):
+            continue
+        if filters["genre_filter"] not in ("All", effective_genre(video, rating)):
+            continue
+        if rating.get("rated_at"):
+            if coerce_int(rating.get("rating_music"), 3) < filters["min_rating_music"]:
                 continue
-            if rating_video < filters["min_rating_video"]:
+            if coerce_int(rating.get("rating_video"), 3) < filters["min_rating_video"]:
                 continue
-            candidate_videos.append(merge_user_rating(video_data, user))
-        elif filters["include_unrated"]:
-            candidate_videos.append(merge_user_rating(video_data, user))
+        elif not filters["include_unrated"]:
+            continue
+        candidates.append(merge_user_rating(video, rating))
 
-    candidate_videos.sort(key=lambda x: (str(x.get("artist") or "").lower(), str(x.get("track") or "").lower()))
-    return candidate_videos
+    candidates.sort(key=lambda v: (str(v.get("artist") or "").lower(), str(v.get("track") or "").lower()))
+    return candidates

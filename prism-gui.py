@@ -28,8 +28,9 @@ from auth import (
     requires_admin, requires_csrf, reserve_attempt,
 )
 from ratings import (
-    MUSIC_RATINGS, VIDEO_RATINGS, build_rating_update, collect_genres_for_user,
-    extract_user_rating, filter_videos, merge_user_rating, play_filters, rating_key_for_user_id,
+    MUSIC_RATINGS, VIDEO_RATINGS, build_rating_update, effective_genre,
+    extract_user_rating, filter_videos, genre_differs, iter_user_ratings, merge_user_rating,
+    play_filter_redirect, play_filters, rating_key_for_user_id, sorted_genres,
 )
 from import_validation import parse_video_ids, publication_url, youtube_id
 from ingestion import (
@@ -453,13 +454,13 @@ def delete_user_and_ratings(user_id: str, *, expected_update_time=None) -> dict:
     return result
 
 
-def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
+def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None, genres=None):
     """Reusable function to filter videos based on user-specific criteria."""
     try:
         if videos is None:
             cache = catalog_cache.ensure_musicvideos_cache(db)
             videos = cache.get("videos") or []
-        return filter_videos(videos, filters, user), None
+        return filter_videos(videos, filters, user, genres), None
     except ServiceUnavailable:
         raise
     except Exception as e:
@@ -589,43 +590,30 @@ def rating_mode():
     try:
         cache = catalog_cache.ensure_musicvideos_cache(db)
         videos = cache.get("videos") or []
-        base_genres = cache.get("base_genres") or set()
-        unique_genres = set(base_genres)
-        for data in videos:
-            if not data:
-                continue
-            rating = extract_user_rating(data, user)
-            if rating.get("genre_override"):
-                unique_genres.add(rating.get("genre_override"))
+        genres = set(cache.get("base_genres") or ())
+        for data, rating in iter_user_ratings(videos, user, genres):
             if selected_video_id and data.get("video_id") == selected_video_id:
-                selected_video = merge_user_rating(data, user)
+                selected_video = (data, rating)
             if not rating.get("rated_at"):
-                unrated_videos.append(merge_user_rating(data, user))
-
-        unique_genres.discard("Unknown")
-        sorted_genres = sorted(list(unique_genres))
+                unrated_videos.append((data, rating))
         videos_left = len(unrated_videos)
     except ServiceUnavailable:
         raise
     except Exception as e:
         print(f"An error occurred while fetching videos: {type(e).__name__}")
         index_error = extract_index_error_info(e)
-        sorted_genres = []
+        genres = set()
         unrated_videos = []
-        videos_left = 0
 
-    if selected_video_id:
-        if not selected_video:
-            return "Video not found.", 404
-        return render_template('rate.html', video=selected_video, genres=sorted_genres, music_ratings=MUSIC_RATINGS, video_ratings=VIDEO_RATINGS, videos_left=videos_left, index_error=index_error)
-
-    if not unrated_videos:
-        return render_template('rate.html', video=None, genres=sorted_genres, music_ratings=MUSIC_RATINGS, video_ratings=VIDEO_RATINGS, videos_left=0, index_error=index_error)
-
-    # Select a random video from the fetched list
-    video = random.choice(unrated_videos)
-
-    return render_template('rate.html', video=video, genres=sorted_genres, music_ratings=MUSIC_RATINGS, video_ratings=VIDEO_RATINGS, videos_left=videos_left, index_error=index_error)
+    if selected_video_id and not selected_video:
+        return "Video not found.", 404
+    if not selected_video_id and unrated_videos:
+        selected_video = random.choice(unrated_videos)
+    return render_template(
+        "rate.html", video=merge_user_rating(*selected_video) if selected_video else None,
+        genres=sorted_genres(genres), music_ratings=MUSIC_RATINGS, video_ratings=VIDEO_RATINGS,
+        videos_left=videos_left, index_error=index_error,
+    )
 
 
 @app.route('/play', methods=['GET', 'POST'])
@@ -648,7 +636,8 @@ def playing_mode():
 
     cache = catalog_cache.ensure_musicvideos_cache(db)
     cached_videos = cache.get("videos") or []
-    filtered_videos, index_error = get_filtered_videos_list(db, current_filters, user, videos=cached_videos)
+    genres = set(cache.get("base_genres") or ())
+    filtered_videos, index_error = get_filtered_videos_list(db, current_filters, user, cached_videos, genres)
 
     videos_count = len(filtered_videos)
 
@@ -663,20 +652,12 @@ def playing_mode():
         if not video:
             video = random.choice(filtered_videos)
 
-    # --- Fetch All Genres for Dropdowns ---
-    try:
-        base_genres = cache.get("base_genres") or set()
-        sorted_genres = collect_genres_for_user(cached_videos, user, base_genres)
-    except Exception as e:
-        print(f"An error occurred while fetching genres: {type(e).__name__}")
-        sorted_genres = []
-
     export_message = request.args.get('export_message')
 
     return render_template(
         'play.html',
         video=video,
-        genres=sorted_genres,
+        genres=sorted_genres(genres),
         filters=current_filters,
         music_ratings=MUSIC_RATINGS,
         video_ratings=VIDEO_RATINGS,
@@ -722,7 +703,7 @@ def admin_mode():
             if rating.get("rejected"):
                 rejected_count += 1
 
-            genre = rating.get("genre_override") or data.get("genre") or "Unknown"
+            genre = effective_genre(data, rating) or "Unknown"
             genre_counts[genre] = genre_counts.get(genre, 0) + 1
 
         def calc_pct(count, total):
@@ -860,13 +841,8 @@ def admin_database():
         rows = []
         for data in videos:
             rating = extract_user_rating(data, user)
-            genre_override = rating.get("genre_override")
-            genre_original = data.get("genre")
-            genre_override_value = serialize_value(genre_override)
-            genre_original_value = serialize_value(genre_original)
-            normalized_override = genre_override_value.strip().casefold() if genre_override_value else ""
-            normalized_original = genre_original_value.strip().casefold() if genre_original_value else ""
-            genre_overridden = bool(genre_override_value) and normalized_override != normalized_original
+            genre_override_value = serialize_value(rating.get("genre_override"))
+            genre_original_value = serialize_value(data.get("genre"))
             row = {
                 "video_id": data.get("video_id"),
                 "artist": serialize_value(data.get("artist")),
@@ -877,9 +853,9 @@ def admin_database():
                 "date_prism": serialize_value(data.get("date_prism")),
                 "date_rated": serialize_value(rating.get("rated_at")),
                 "source": serialize_value(data.get("source")),
-                "genre": genre_override_value or genre_original_value,
+                "genre": serialize_value(effective_genre(data, rating)),
                 "genre_original": genre_original_value,
-                "genre_overridden": genre_overridden,
+                "genre_overridden": genre_differs(genre_override_value, genre_original_value),
                 "genre_ai_fidelity": serialize_value(data.get("genre_ai_fidelity")),
                 "genre_ai_remarks": serialize_value(data.get("genre_ai_remarks")),
                 "ai_model": serialize_value(data.get("ai_model")),
@@ -1074,17 +1050,7 @@ def skip_video():
     """
     Skips the current video but preserves the filter settings.
     """
-    # Re-apply filters for the next video by redirecting with query parameters
-    filters = {
-        'min_rating_music': request.form.get('min_rating_music_hidden'),
-        'min_rating_video': request.form.get('min_rating_video_hidden'),
-        'genre_filter': request.form.get('genre_filter_hidden'),
-        'favorite_only': request.form.get('favorite_only_hidden'),
-        'four_k_only': request.form.get('four_k_only_hidden'),
-        'include_unrated': request.form.get('include_unrated_hidden'),
-        'exclude_rejected': request.form.get('exclude_rejected_hidden')
-    }
-    return redirect(url_for('playing_mode', **{k: v for k, v in filters.items() if v is not None}))
+    return redirect(url_for("playing_mode", **play_filter_redirect(request.form)))
 
 def save_video_rating(video_id, user, form):
     video = catalog_cache.get_cached_video(db, video_id)
@@ -1142,17 +1108,7 @@ def save_play_rating(video_id):
     if wants_json:
         return {"saved": True}
 
-    # Re-apply filters for the next video by redirecting with query parameters
-    filters = {
-        'min_rating_music': request.form.get('min_rating_music_hidden'),
-        'min_rating_video': request.form.get('min_rating_video_hidden'),
-        'genre_filter': request.form.get('genre_filter_hidden'),
-        'favorite_only': request.form.get('favorite_only_hidden'),
-        'four_k_only': request.form.get('four_k_only_hidden'),
-        'include_unrated': request.form.get('include_unrated_hidden'),
-        'exclude_rejected': request.form.get('exclude_rejected_hidden')
-    }
-    return redirect(url_for('playing_mode', **{k: v for k, v in filters.items() if v is not None}))
+    return redirect(url_for("playing_mode", **play_filter_redirect(request.form)))
 
 @app.route("/api/youtube_info")
 @login.requires_auth

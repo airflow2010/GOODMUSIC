@@ -5,16 +5,10 @@ import sys
 
 from google.cloud import firestore
 
-from ingestion import init_firestore_db, update_catalog_document
+from ingestion import COLLECTION_NAME, init_firestore_db, update_catalog_document
+from ratings import legacy_rating_from_video, rating_key_for_user_id
 
-COLLECTION_NAME = "musicvideos"
 USERS_COLLECTION = "users"
-
-
-def rating_key_for_user_id(user_id: str) -> str:
-    import base64
-    token = base64.urlsafe_b64encode(user_id.encode("utf-8")).decode("ascii").rstrip("=")
-    return token or "user"
 
 
 def ensure_admin_user(db, user_id: str, auth_provider: str, *, dry_run: bool) -> str:
@@ -39,22 +33,6 @@ def ensure_admin_user(db, user_id: str, auth_provider: str, *, dry_run: bool) ->
         else:
             doc_ref.set(changes, merge=True)
     return rating_key
-
-
-def build_legacy_rating(video_data: dict) -> dict:
-    if not video_data or not video_data.get("date_rated"):
-        return {}
-    rating = {
-        "rating_music": video_data.get("rating_music", 3),
-        "rating_video": video_data.get("rating_video", 3),
-        "favorite": bool(video_data.get("favorite", False)),
-        "rejected": bool(video_data.get("rejected", False)),
-        "rated_at": video_data.get("date_rated"),
-        "updated_at": firestore.SERVER_TIMESTAMP,
-    }
-    if video_data.get("genre"):
-        rating["genre_override"] = video_data.get("genre")
-    return rating
 
 
 def main():
@@ -90,7 +68,7 @@ def main():
         for doc in docs:
             data = doc.to_dict() or {}
             ratings = data.get("ratings") or {}
-            legacy_rating = build_legacy_rating(data)
+            legacy_rating = legacy_rating_from_video(data)
             if legacy_rating and rating_key not in ratings:
                 missing_count += 1
                 if len(missing_samples) < 10:
@@ -121,7 +99,7 @@ def main():
             updates["rand"] = random.random()
 
         ratings = data.get("ratings") or {}
-        legacy_rating = build_legacy_rating(data)
+        legacy_rating = legacy_rating_from_video(data)
 
         if args.remove_legacy:
             if legacy_rating and rating_key in ratings:
@@ -145,7 +123,7 @@ def main():
                 continue
 
             if legacy_rating:
-                updates[f"ratings.{rating_key}"] = legacy_rating
+                updates[f"ratings.{rating_key}"] = dict(legacy_rating, updated_at=firestore.SERVER_TIMESTAMP)
                 migrated += 1
             else:
                 skipped += 1
