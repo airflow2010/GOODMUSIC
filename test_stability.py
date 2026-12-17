@@ -226,6 +226,15 @@ class DeletionTests(GuiTests):
         reviews.update.assert_called_once_with(reviewed.reference, {"processed_by": self.gui.firestore.DELETE_FIELD})
         self.user.delete.assert_called_once()
 
+    def test_projection_escapes_special_characters_in_rating_key(self):
+        self.user.get.return_value.to_dict.return_value = {"rating_key": "user-2"}
+        self.target.to_dict.return_value = {"ratings": {"user-2": {}}}
+        result = self.gui.delete_user_and_ratings("demo")
+        self.assertTrue(result["deleted"])
+        self.videos.select.assert_called_once_with(["ratings.`user-2`"])
+        self.db.batch.return_value.update.assert_called_once_with(
+            self.target.reference, {"ratings.user-2": self.gui.firestore.DELETE_FIELD})
+
     def test_failed_commit_can_be_retried_without_stale_cache(self):
         self.bump.side_effect = [RuntimeError("offline"), 42]
         self.assertFalse(self.gui.delete_user_and_ratings("demo")["deleted"])
@@ -251,6 +260,13 @@ class DeletionTests(GuiTests):
         self.assertFalse(self.gui.delete_user_and_ratings("demo")["deleted"])
         self.user.delete.assert_not_called()
         self.bump.assert_not_called()
+
+    def test_purge_skips_account_changed_since_inactivity_check(self):
+        self.user.get.return_value.update_time = 2
+        result = self.gui.delete_user_and_ratings("demo", expected_update_time=1)
+        self.assertFalse(result["deleted"])
+        self.stream.assert_not_called()
+        self.user.delete.assert_not_called()
 
     def test_protected_admin_not_deleted(self):
         self.user.get.return_value.to_dict.return_value = {"role": "admin"}
@@ -345,3 +361,44 @@ class AudioTests(unittest.TestCase):
         with ingestion.download_audio_for_analysis("video") as result:
             self.assertEqual(result, (None, "progressive_fallback_too_large"))
         self.assertEqual([call.args[2] for call in self.download.call_args_list], [False, True])
+
+
+class PlaySaveTests(GuiTests):
+    def setUp(self):
+        super().setUp()
+        self.client = self.gui.app.test_client()
+        self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={"id": "test"}))
+        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.save = self.enterContext(patch.object(self.gui, "save_video_rating"))
+        self.filter = self.enterContext(patch.object(self.gui, "get_filtered_videos_list"))
+        with self.client.session_transaction() as session:
+            session["_csrf_token"] = "token"
+
+    def post(self, accept="application/json", csrf="token"):
+        return self.client.post("/save_play_rating/video", headers={"Accept": accept},
+                                data={"csrf_token": csrf, "four_k_only_hidden": "true", "rating_music": "4"})
+
+    def test_json_save_does_not_redirect_or_rebuild_playlist(self):
+        response = self.post()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {"saved": True})
+        self.assertIsNone(response.location)
+        self.filter.assert_not_called()
+        self.save.assert_called_once()
+        self.assertEqual(self.save.call_args.args[2]["rating_music"], "4")
+
+    def test_plain_form_keeps_filter_redirect(self):
+        response = self.post("text/html")
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("four_k_only=true", response.location)
+
+    def test_json_save_still_requires_csrf(self):
+        self.assertEqual(self.post(csrf="bad").status_code, 403)
+        self.save.assert_not_called()
+
+    def test_json_failures_do_not_expose_details(self):
+        for exc, code in [(RuntimeError("private"), 500), (self.gui.ServiceUnavailable(), 503)]:
+            self.save.side_effect = exc
+            response = self.post()
+            self.assertEqual(response.status_code, code)
+            self.assertEqual(response.json, {"saved": False})

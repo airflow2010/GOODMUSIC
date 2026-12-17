@@ -192,6 +192,7 @@
                 <button type="submit" class="save-button">Save</button>
             </div>
         </form>
+        <div id="rating-status" role="status"></div>
 
         <div class="info">
             <p><strong>source:</strong> <a href="{{ video.source }}" target="_blank">{{ video.source }}</a></p>
@@ -296,25 +297,37 @@
         // AJAX for rating form
         const ratingForm = document.getElementById('rating-form');
         if (ratingForm) {
-            ratingForm.addEventListener('submit', function(e) {
-                e.preventDefault();
-                const form = this;
-                const btn = form.querySelector('.save-button');
-                const originalText = btn.textContent;
+            const btn = ratingForm.querySelector('.save-button');
+            const status = document.getElementById('rating-status');
+            const originalText = btn.textContent;
+            ratingForm.addEventListener('input', () => { status.textContent = ''; });
+            ratingForm.addEventListener('submit', async (event) => {
+                event.preventDefault();
+                if (btn.disabled) return;
 
+                btn.disabled = true;
                 btn.textContent = 'Saving...';
-
-                fetch(form.action, {
-                    method: 'POST',
-                    body: new FormData(form)
-                }).then(response => {
-                    if (response.ok) {
-                        btn.textContent = 'Saved';
-                        setTimeout(() => {
-                            btn.textContent = originalText;
-                        }, 1000);
+                status.textContent = '';
+                const data = new FormData(ratingForm);
+                try {
+                    const response = await fetch(ratingForm.action, {
+                        method: 'POST',
+                        headers: {Accept: 'application/json'},
+                        redirect: 'error',
+                        body: data
+                    });
+                    if (!response.ok || !(await response.json()).saved) {
+                        throw new Error('Save failed');
                     }
-                });
+                    const changed = new URLSearchParams(data).toString() !==
+                        new URLSearchParams(new FormData(ratingForm)).toString();
+                    status.textContent = changed ? 'You have unsaved changes.' : 'Saved';
+                } catch {
+                    status.textContent = 'Could not save rating. Please try again.';
+                } finally {
+                    btn.disabled = false;
+                    btn.textContent = originalText;
+                }
             });
         }
     });

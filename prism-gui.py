@@ -720,13 +720,16 @@ def is_protected_user(user_id: str, user_data: dict, current_user_id: str) -> bo
     return False
 
 
-def delete_user_and_ratings(user_id: str) -> dict:
+def delete_user_and_ratings(user_id: str, *, expected_update_time=None) -> dict:
     """Remove personal data in retryable batches before removing the account."""
     result = {"deleted": False, "ratings_removed": 0}
     try:
         user_ref = db.collection(USERS_COLLECTION).document(user_id)
         snapshot = user_ref.get()
         if not snapshot.exists:
+            return result
+        # A purge can take time. Skip accounts that changed since the inactivity check.
+        if expected_update_time is not None and snapshot.update_time != expected_update_time:
             return result
         data = snapshot.to_dict() or {}
         if user_id == ADMIN_USER or data.get("role") == "admin":
@@ -735,7 +738,9 @@ def delete_user_and_ratings(user_id: str) -> dict:
         field = f"ratings.{key}"
 
         # Read only this user's field. Finish the stream before issuing writes.
-        videos = db.collection(COLLECTION_NAME).select([field]).stream()
+        # select() expects an escaped field path. update() escapes each component itself.
+        projection = firestore.Client.field_path("ratings", key)
+        videos = db.collection(COLLECTION_NAME).select([projection]).stream()
         refs = [doc.reference for doc in videos
                 if key in ((doc.to_dict() or {}).get("ratings") or {})]
         for offset in range(0, len(refs), 400):
@@ -1562,7 +1567,7 @@ def purge_inactive_users():
         if not last_seen:
             continue
         if last_seen <= cutoff:
-            result = delete_user_and_ratings(doc.id)
+            result = delete_user_and_ratings(doc.id, expected_update_time=doc.update_time)
             if result.get("error"):
                 return redirect(url_for("admin_mode", user_message=result["error"], inactive_days=days))
             if result.get("deleted"):
@@ -1624,19 +1629,23 @@ def save_rating(video_id):
 @requires_auth
 @requires_csrf
 def save_play_rating(video_id):
-    """
-    Saves ratings from the play mode and redirects back to play mode
-    with the same filters.
-    """
+    """Keep the player running for AJAX saves. Plain forms return to the filtered playlist."""
+    wants_json = request.accept_mimetypes.best == "application/json"
     if not db:
-        return "Error: Firestore client not initialized.", 500
+        return ({"saved": False}, 503) if wants_json else ("Firestore unavailable.", 503)
 
     try:
         save_video_rating(video_id, current_user(), request.form)
     except ServiceUnavailable:
+        if wants_json:
+            return {"saved": False}, 503
         raise
-    except Exception as e:
-        return f"An error occurred: {e}", 500
+    except Exception:
+        app.logger.exception("Could not save play rating")
+        return ({"saved": False}, 500) if wants_json else ("Could not save rating.", 500)
+
+    if wants_json:
+        return {"saved": True}
 
     # Re-apply filters for the next video by redirecting with query parameters
     filters = {
