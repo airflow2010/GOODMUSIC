@@ -351,13 +351,15 @@ python prism-gui.py
 # open http://127.0.0.1:8080
 ```
 ### 2b) Run the Flask UI in Google Cloud
+Check the upload list with `gcloud meta list-files-for-upload` before deploying. Only runtime sources, templates, static assets and build instructions belong there. Configure credentials separately through Secret Manager. Run `sh update-google-cloud-run.sh` or the equivalent command below.
+
 ```bash
 gcloud run deploy prism-gui \
   --source . \
   --platform managed \
   --region europe-west4 \
   --allow-unauthenticated \
-  --set-secrets="ADMIN_USER=ADMIN_USER:latest,ADMIN_PASSWORD=ADMIN_PASSWORD:latest"
+  --update-secrets="ADMIN_USER=ADMIN_USER:latest,ADMIN_PASSWORD=ADMIN_PASSWORD:latest,FLASK_SECRET_KEY=FLASK_SECRET_KEY:latest"
 ```
 
 You will get a dynamic URL which you can then use to access the app. You can map a custom domain to the app (in GCC/Cloud Run/Domain Mappings).

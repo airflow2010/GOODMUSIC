@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED True
 # Copy local code to the container image.
 ENV APP_HOME /app
 WORKDIR $APP_HOME
-COPY . ./
+COPY requirements.txt ./
 
 # Install Node.js (required for yt-dlp JS challenge solving in cloud).
 RUN apt-get update \
@@ -20,6 +20,10 @@ RUN apt-get update \
 
 # Install production dependencies.
 RUN pip install --no-cache-dir -r requirements.txt
+
+COPY ingestion.py video_resolution.py prism-gui.py scrape_to_firestore.py ./
+COPY templates/*.html ./templates/
+COPY static/style.css static/script.js static/prism_fullsize.png ./static/
 
 # Run the web service on container startup. Here we use the gunicorn
 # webserver, with one worker process and 8 threads.

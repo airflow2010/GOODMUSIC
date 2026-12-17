@@ -1,0 +1,17 @@
+# Only runtime inputs belong in a source deployment.
+*
+!Dockerfile
+!.dockerignore
+!requirements.txt
+!ingestion.py
+!video_resolution.py
+!prism-gui.py
+!scrape_to_firestore.py
+!templates/
+templates/*
+!templates/*.html
+!static/
+static/*
+!static/style.css
+!static/script.js
+!static/prism_fullsize.png

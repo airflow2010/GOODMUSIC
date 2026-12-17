@@ -4,4 +4,4 @@ gcloud run deploy prism-gui \
   --platform managed \
   --region europe-west4 \
   --allow-unauthenticated \
-  --set-secrets="ADMIN_USER=ADMIN_USER:latest,ADMIN_PASSWORD=ADMIN_PASSWORD:latest"
+  --update-secrets="ADMIN_USER=ADMIN_USER:latest,ADMIN_PASSWORD=ADMIN_PASSWORD:latest,FLASK_SECRET_KEY=FLASK_SECRET_KEY:latest"
