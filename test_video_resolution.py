@@ -3,7 +3,6 @@
 import importlib
 import json
 import os
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -55,17 +54,19 @@ class ResolutionTests(unittest.TestCase):
             "genre": "Pop", "artist": "A", "track": "B", "fidelity": 90, "remarks": "Test",
         })
         extract = ydl.return_value.__enter__.return_value.extract_info
-        with tempfile.TemporaryDirectory() as directory:
-            with tempfile.NamedTemporaryFile(dir=directory, delete=False, suffix=".m4a") as audio:
-                audio.write(b"audio")
-            extract.side_effect = [
-                {"formats": [
-                    {"format_id": "401", "height": 2160, "acodec": "none", "vcodec": "av1"},
-                    {"format_id": "140", "vcodec": "none", "acodec": "aac"},
-                ]},
-                {"filepath": audio.name},
-            ]
-            result = ingestion.ingest_single_video(db, None, Path(directory).name, "test", model)
+
+        def download(url, download):
+            if download:
+                path = Path(ydl.call_args.args[0]["outtmpl"].replace("%(ext)s", "m4a"))
+                path.write_bytes(b"audio")
+                return {"filepath": str(path)}
+            return {"formats": [
+                {"format_id": "401", "height": 2160, "acodec": "none", "vcodec": "av1"},
+                {"format_id": "140", "vcodec": "none", "acodec": "aac"},
+            ]}
+
+        extract.side_effect = download
+        result = ingestion.ingest_single_video(db, None, "video", "test", model)
         self.assertEqual(result["status"], "added")
         self.assertEqual(db.batch.return_value.create.call_args.args[1]["youtube_max_resolution"], 2160)
         self.assertEqual(extract.call_count, 2)

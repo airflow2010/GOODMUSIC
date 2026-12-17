@@ -173,6 +173,8 @@ def predict_genre(client: genai.Client, model_name: str, video_id: Optional[str]
         try:
             with open(audio_path, "rb") as f:
                 audio_bytes = f.read()
+            if not audio_bytes:
+                raise ValueError("Empty audio file")
             contents.append(types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp4"))
             prompt_text += ". Analyze the audio rhythm, instrumentation, and vocals."
         except Exception as e:
@@ -395,52 +397,48 @@ def main():
 
     # Download Audio
     print("   Downloading audio for analysis...")
-    audio_path, audio_error = download_audio_for_analysis(args.video_id)
-    if audio_path:
-        print(f"   ✅ Audio downloaded to {audio_path}")
-    else:
-        print(f"   ⚠️ Audio download failed: {audio_error or 'unknown'}")
+    with download_audio_for_analysis(args.video_id) as (audio_path, audio_error):
+        if audio_path:
+            print(f"   ✅ Audio downloaded to {audio_path}")
+        else:
+            print(f"   ⚠️ Audio download failed: {audio_error or 'unknown'}")
 
-    print("-" * 60)
-    
-    results = []
-    
-    scenarios = [
-        # ("ID Only", False, False),
-        ("ID + Metadata", True, False),
-        ("ID + Metadata + Audio", True, True),
-        ("Audio Only", False, True),
-    ]
-    
-    # Create a list of all tasks to run
-    tasks = []
-    for model_name in AI_MODELS:
-        for scenario_name, use_meta, use_audio in scenarios:
-            tasks.append(
-                (client, model_name, scenario_name, use_meta, use_audio, args.video_id, title, description, audio_path)
-            )
+        print("-" * 60)
 
-    print(f"🤖 Starting parallel execution of {len(tasks)} tests...")
+        results = []
 
-    # Use a ThreadPoolExecutor to run tests in parallel
-    with concurrent.futures.ThreadPoolExecutor(max_workers=25) as executor:
-        # Submit all tasks and get future objects
-        future_to_task = {executor.submit(run_prediction_task, task): task for task in tasks}
-        
-        # Collect results as they complete
-        for future in concurrent.futures.as_completed(future_to_task):
-            try:
-                results.append(future.result())
-            except Exception as exc:
-                task_info = future_to_task[future]
-                model_name = task_info[1]
-                scenario_name = task_info[2]
-                print(f"   ❌ An unexpected error occurred in task {model_name} ({scenario_name}): {exc}")
-                results.append({"model": model_name, "scenario": scenario_name, "error": f"Future exception: {exc}"})
+        scenarios = [
+            # ("ID Only", False, False),
+            ("ID + Metadata", True, False),
+            ("ID + Metadata + Audio", True, True),
+            ("Audio Only", False, True),
+        ]
 
-    # Cleanup
-    if audio_path and os.path.exists(audio_path):
-        os.remove(audio_path)
+        # Create a list of all tasks to run
+        tasks = []
+        for model_name in AI_MODELS:
+            for scenario_name, use_meta, use_audio in scenarios:
+                tasks.append(
+                    (client, model_name, scenario_name, use_meta, use_audio, args.video_id, title, description, audio_path)
+                )
+
+        print(f"🤖 Starting parallel execution of {len(tasks)} tests...")
+
+        # Use a ThreadPoolExecutor to run tests in parallel
+        with concurrent.futures.ThreadPoolExecutor(max_workers=25) as executor:
+            # Submit all tasks and get future objects
+            future_to_task = {executor.submit(run_prediction_task, task): task for task in tasks}
+
+            # Collect results as they complete
+            for future in concurrent.futures.as_completed(future_to_task):
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    task_info = future_to_task[future]
+                    model_name = task_info[1]
+                    scenario_name = task_info[2]
+                    print(f"   ❌ An unexpected error occurred in task {model_name} ({scenario_name}): {exc}")
+                    results.append({"model": model_name, "scenario": scenario_name, "error": f"Future exception: {exc}"})
 
     # Summary Table
     print("\n" + "=" * 100)

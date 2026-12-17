@@ -5,7 +5,9 @@ import time
 import json
 import base64
 import random
-import glob
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional
@@ -595,50 +597,8 @@ def summarize_download_attempt_plan(attempt_plan: List[DownloadCandidate]) -> st
     return "; ".join(groups)
 
 
-def _resolve_downloaded_file_path(ydl, info: dict, video_id: str) -> Optional[str]:
-    """Best-effort resolution of the final downloaded file path from yt-dlp metadata."""
-    candidate_paths: List[str] = []
-
-    requested_downloads = info.get("requested_downloads")
-    if isinstance(requested_downloads, list):
-        for download in requested_downloads:
-            if not isinstance(download, dict):
-                continue
-            for key in ("filepath", "_filename"):
-                path = download.get(key)
-                if path and path not in candidate_paths:
-                    candidate_paths.append(path)
-
-    for key in ("filepath", "_filename"):
-        path = info.get(key)
-        if path and path not in candidate_paths:
-            candidate_paths.append(path)
-
-    try:
-        prepared_path = ydl.prepare_filename(info)
-    except Exception:
-        prepared_path = None
-    if prepared_path and prepared_path not in candidate_paths:
-        candidate_paths.append(prepared_path)
-
-    for path in candidate_paths:
-        if path and os.path.exists(path):
-            return path
-
-    matching_files = [
-        path
-        for path in glob.glob(f"/tmp/{video_id}*")
-        if os.path.isfile(path) and not path.endswith(".part")
-    ]
-    if matching_files:
-        matching_files.sort(key=os.path.getmtime, reverse=True)
-        return matching_files[0]
-
-    return candidate_paths[0] if candidate_paths else None
-
-
 def _attempt_download(
-    video_id: str, use_cookies: bool, video_fields: Optional[dict] = None,
+    video_id: str, directory: Path, use_cookies: bool, video_fields: Optional[dict] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """A single download attempt, with or without cookies. Returns (path, error_code)."""
     # Enable JS challenge solving for YouTube (requires Node + EJS remote components).
@@ -647,8 +607,6 @@ def _attempt_download(
         "remote_components": ["ejs:github"],
     }
 
-    # The final file will be .m4a after conversion
-    target_m4a_path = f"/tmp/{video_id}.m4a"
     has_ffmpeg = shutil.which("ffmpeg") is not None
 
     # --- Step 1: Get video info without downloading ---
@@ -793,7 +751,7 @@ def _attempt_download(
         download_attempt_idx += 1
         ydl_opts = {
             "format": format_selector,
-            "outtmpl": f"/tmp/{video_id}.%(ext)s",
+            "outtmpl": str(directory / "media.%(ext)s"),
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -829,25 +787,17 @@ def _attempt_download(
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                # extract_info with download=True returns the info dict after processing
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+                ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
 
-                # If ffmpeg was used, we expect the .m4a file
-                if has_ffmpeg and os.path.exists(target_m4a_path):
-                    print(f"     - ✅ Successfully downloaded and converted audio to {target_m4a_path}")
-                    return target_m4a_path, None
+                # Only accept a finished output matching our template in this attempt's directory.
+                outputs = sorted(directory.glob("media.*"), key=lambda path: path.suffix != ".m4a")
+                for path in outputs:
+                    if (path.is_file() and not path.is_symlink() and len(path.suffixes) == 1
+                            and path.suffix not in (".part", ".ytdl") and path.stat().st_size):
+                        print(f"     - ✅ Successfully downloaded audio to {path}")
+                        return str(path), None
 
-                # If no ffmpeg, or conversion failed, find the actual downloaded file
-                filepath = _resolve_downloaded_file_path(ydl, info, video_id)
-
-                if filepath and os.path.exists(filepath):
-                    print(f"     - ✅ Successfully downloaded audio (raw) to {filepath}")
-                    return filepath, None
-
-                if filepath:
-                    print(f"     - ⚠️ Download appeared to succeed, but file '{filepath}' was not found.")
-                else:
-                    print("     - ⚠️ Download appeared to succeed, but yt-dlp did not expose a usable output path.")
+                print("     - ⚠️ No usable audio file after download.")
                 last_error_text = "file_not_found_after_download"
 
         except Exception as e:
@@ -874,11 +824,8 @@ def _attempt_download(
                 )
 
         # Cleanup partial files before trying the next format candidate.
-        for path in glob.glob(f"/tmp/{video_id}*"):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        for path in directory.glob("media.*"):
+            path.unlink(missing_ok=True)
 
     if last_error_text:
         print(f"     - ⚠️ Exhausted all format candidates. Last error: {last_error_text}")
@@ -891,47 +838,25 @@ def _attempt_download(
     return None, "audio_download_failed"
 
 
-def download_audio_for_analysis(
-    video_id: str, video_fields: Optional[dict] = None,
-) -> tuple[Optional[str], Optional[str]]:
-    """
-    Downloads the audio of a YouTube video to a temporary file for AI analysis.
-    It first tries un-authenticated, then falls back to using cookies if that fails.
-    When supplied, video_fields collects the highest quality across both attempts.
-    """
-    # Clean up any previous attempts to ensure a fresh start
-    for ext in ['.webm', '.mp4', '.m4a', '.m4a.part', '.part']:
-        temp_file = f"/tmp/{video_id}{ext}"
-        if os.path.exists(temp_file):
-            try:
-                os.remove(temp_file)
-            except OSError:
-                pass
+@contextmanager
+def download_audio_for_analysis(video_id: str, video_fields: Optional[dict] = None):
+    """Keep the download alive only while the caller uses it, including on errors."""
+    errors = []
+    for use_cookies in (False, True):
+        if use_cookies and not os.path.exists("cookies.txt"):
+            break
+        with tempfile.TemporaryDirectory(prefix="prism-audio-") as directory:
+            path, error = _attempt_download(video_id, Path(directory), use_cookies, video_fields)
+            if path:
+                yield path, None
+                return
+            errors.append(error)
 
-    # --- Attempt 1: Un-authenticated ---
-    print("   - Attempting download without authentication...")
-    error_codes = []
-    download_path, error_code = _attempt_download(video_id, use_cookies=False, video_fields=video_fields)
-    if download_path:
-        return download_path, None
-    if error_code:
-        error_codes.append(error_code)
-
-    # --- Attempt 2: Authenticated (if cookies exist) ---
-    if os.path.exists("cookies.txt"):
-        print("\n   - Un-authenticated download failed. Retrying with authentication (cookies)...")
-        download_path, error_code = _attempt_download(video_id, use_cookies=True, video_fields=video_fields)
-        if download_path:
-            return download_path, None
-        if error_code:
-            error_codes.append(error_code)
-
-    print("   - Both un-authenticated and authenticated download attempts failed.")
-    if "video_unavailable" in error_codes:
-        return None, "video_unavailable"
-    if "auth_hls_only_formats" in error_codes:
-        return None, "auth_hls_only_formats"
-    return None, "audio_download_failed"
+    for code in ("video_unavailable", "auth_hls_only_formats", "progressive_fallback_too_large"):
+        if code in errors:
+            yield None, code
+            return
+    yield None, "audio_download_failed"
 
 
 def predict_genre(
@@ -962,13 +887,20 @@ def predict_genre(
         "Punk",
     ]
 
-    audio_path, audio_error = download_audio_for_analysis(video_id, video_fields=video_fields)
-    
-    # 1) Refrain from calling AI-API if audio download failed
-    if not audio_path:
-        return None, audio_error or "audio_download_failed"
+    with download_audio_for_analysis(video_id, video_fields) as (audio_path, audio_error):
+        if not audio_path:
+            return None, audio_error or "audio_download_failed"
+        try:
+            audio_bytes = Path(audio_path).read_bytes()
+        except OSError:
+            return None, "audio_download_failed"
+        if not audio_bytes:
+            return None, "audio_download_failed"
 
-    parts = []
+    mime_type = {
+        ".webm": "audio/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+    }.get(Path(audio_path).suffix.lower(), "audio/mp4")
+    parts = [types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)]
 
     prompt_parts = [f"Categorize the music genre of the song with YouTube Video ID '{video_id}'"]
     if video_title:
@@ -988,24 +920,6 @@ def predict_genre(
         'For "artist" and "track", provide the most likely names, or leave empty if unknown.\n'
         'Do not hallucinate. If you don\'t know, return "Unknown".'
     )
-
-    try:
-        with open(audio_path, "rb") as f:
-            audio_bytes = f.read()
-        
-        # Determine mime_type based on extension
-        ext = os.path.splitext(audio_path)[1].lower().replace(".", "")
-        mime_type = "audio/mp4" # default
-        if ext == "webm":
-            mime_type = "audio/webm"
-        elif ext == "mp3":
-            mime_type = "audio/mpeg"
-        elif ext == "wav":
-            mime_type = "audio/wav"
-            
-        parts.append(types.Part.from_bytes(data=audio_bytes, mime_type=mime_type))
-    except Exception:
-        pass
 
     parts.append(types.Part.from_text(text="".join(prompt_parts) + instruction_text))
 
@@ -1062,12 +976,6 @@ def predict_genre(
         return (genre, analysis.fidelity, analysis.remarks, analysis.artist, analysis.track), None
     except Exception as e:
         return None, f"parse_error: {str(e)}"
-    finally:
-        if audio_path and os.path.exists(audio_path):
-            try:
-                os.remove(audio_path)
-            except OSError:
-                pass
 
 
 def ingest_single_video(

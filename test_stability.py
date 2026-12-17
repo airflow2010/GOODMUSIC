@@ -1,8 +1,10 @@
 """Offline regression tests for catalog writes, caching and error handling."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+import ingestion
 import migrate_ratings
 
 
@@ -174,7 +176,6 @@ class CatalogTests(GuiTests):
         self.stream.assert_called_once()
 
     def test_catalog_commit_returns_actual_increment_without_extra_read(self):
-        import ingestion
         from google.cloud.firestore_v1.types import WriteResult, Value
         batch = self.db.batch.return_value
         batch.commit.return_value = [WriteResult(), WriteResult(
@@ -260,7 +261,6 @@ class DeletionTests(GuiTests):
 
 class ImportTests(unittest.TestCase):
     def setUp(self):
-        import ingestion
         self.ingest = ingestion.ingest_single_video
         self.db = Mock()
         self.ref = self.db.collection.return_value.document.return_value
@@ -291,3 +291,57 @@ class ImportTests(unittest.TestCase):
         self.db.batch.return_value.commit.side_effect = RuntimeError("offline")
         result = self.ingest(self.db, None, "video", "test")
         self.assertEqual(result["status"], "error")
+
+
+class AudioTests(unittest.TestCase):
+    def setUp(self):
+        self.directories = []
+        self.download = self.enterContext(patch.object(ingestion, "_attempt_download", side_effect=self.write_audio))
+
+    def write_audio(self, video_id, directory, use_cookies, video_fields):
+        self.directories.append(directory)
+        (directory / "media.webm.part").write_bytes(b"partial")
+        path = directory / "media.webm"
+        path.write_bytes(b"audio")
+        return str(path), None
+
+    def tearDown(self):
+        for directory in self.directories:
+            self.assertFalse(directory.exists())
+
+    def test_overlapping_downloads_of_same_video(self):
+        with ingestion.download_audio_for_analysis("same") as (first, _):
+            with ingestion.download_audio_for_analysis("same") as (second, _):
+                self.assertNotEqual(first, second)
+            self.assertFalse(Path(second).exists())
+            self.assertEqual(Path(first).read_bytes(), b"audio")
+
+    def test_api_failure_leaves_no_files(self):
+        model = Mock()
+        model.models.generate_content.side_effect = RuntimeError("offline")
+        result, error = ingestion.predict_genre(model, "video", "title")
+        self.assertIsNone(result)
+        self.assertIn("api_error", error)
+        model.models.generate_content.assert_called_once()
+
+    def test_missing_or_empty_audio_skips_api(self):
+        model = Mock()
+        for missing in (True, False):
+            def broken(*args):
+                path, _ = self.write_audio(*args)
+                if missing:
+                    Path(path).unlink()
+                else:
+                    Path(path).write_bytes(b"")
+                return path, None
+
+            self.download.side_effect = broken
+            self.assertEqual(ingestion.predict_genre(model, "video", "title"), (None, "audio_download_failed"))
+        model.models.generate_content.assert_not_called()
+
+    @patch("ingestion.os.path.exists", return_value=True)
+    def test_cookie_retry_preserves_size_error(self, exists):
+        self.download.side_effect = [(None, "progressive_fallback_too_large"), (None, "audio_download_failed")]
+        with ingestion.download_audio_for_analysis("video") as result:
+            self.assertEqual(result, (None, "progressive_fallback_too_large"))
+        self.assertEqual([call.args[2] for call in self.download.call_args_list], [False, True])
