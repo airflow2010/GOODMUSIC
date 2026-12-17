@@ -64,8 +64,6 @@ def legacy_rating_from_video(video_data: dict) -> dict:
     rating = {
         "rating_music": video_data.get("rating_music", 3),
         "rating_video": video_data.get("rating_video", 3),
-        "favorite": bool(video_data.get("favorite", False)),
-        "rejected": bool(video_data.get("rejected", False)),
         "rated_at": video_data.get("date_rated"),
     }
     if video_data.get("genre"):
@@ -85,8 +83,6 @@ def merge_user_rating(video_data: dict, rating: dict) -> dict:
     merged = dict(video_data or {})
     merged["rating_music"] = coerce_int(rating.get("rating_music", 3), 3)
     merged["rating_video"] = coerce_int(rating.get("rating_video", 3), 3)
-    merged["favorite"] = bool(rating.get("favorite", False))
-    merged["rejected"] = bool(rating.get("rejected", False))
     merged["date_rated"] = rating.get("rated_at")
     merged["genre_ai"] = video_data.get("genre") if video_data else None
     merged["genre_override"] = rating.get("genre_override")
@@ -111,8 +107,6 @@ def build_rating_update(video_data: dict, user: dict, form) -> dict:
     rating_data = {
         "rating_music": int(form["rating_music"]),
         "rating_video": int(form["rating_video"]),
-        "favorite": "favorite" in form,
-        "rejected": "rejected" in form,
         "rated_at": rated_at,
         "updated_at": firestore.SERVER_TIMESTAMP,
         "genre_override": submitted_genre,
@@ -122,25 +116,22 @@ def build_rating_update(video_data: dict, user: dict, form) -> dict:
 
 def play_filters(source, is_form):
     """Read checkboxes from form submissions or the redirect query string."""
-    def checked(name, default="false"):
+    def checked(name):
         if is_form:
             return name in source
-        return source.get(name, default).lower() == "true"
+        return source.get(name, "false").lower() == "true"
 
     return {
         "min_rating_music": source.get("min_rating_music", 3, type=int),
         "min_rating_video": source.get("min_rating_video", 3, type=int),
         "genre_filter": source.get("genre_filter", "All"),
-        "favorite_only": checked("favorite_only"),
         "four_k_only": checked("four_k_only"),
         "include_unrated": checked("include_unrated"),
-        "exclude_rejected": checked("exclude_rejected", "true"),
     }
 
 
 def play_filter_redirect(form) -> dict:
-    keys = ("min_rating_music", "min_rating_video", "genre_filter", "favorite_only",
-            "four_k_only", "include_unrated", "exclude_rejected")
+    keys = ("min_rating_music", "min_rating_video", "genre_filter", "four_k_only", "include_unrated")
     return {key: form[f"{key}_hidden"] for key in keys if f"{key}_hidden" in form}
 
 
@@ -148,10 +139,6 @@ def filter_videos(videos, filters, user, genres=None) -> list:
     candidates = []
     for video, rating in iter_user_ratings(videos, user, genres):
         if filters.get("four_k_only") and coerce_int(video.get("youtube_max_resolution"), 0) < 2160:
-            continue
-        if filters["exclude_rejected"] and rating.get("rejected"):
-            continue
-        if filters["favorite_only"] and not rating.get("favorite"):
             continue
         if filters["genre_filter"] not in ("All", effective_genre(video, rating)):
             continue

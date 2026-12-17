@@ -186,6 +186,25 @@ class PlayTests(GuiTests):
             "/play?include_unrated=true&four_k_only=true&genre_filter=Rock"
         )), {"uhd"})
 
+    def test_old_flags_and_filter_links_have_no_effect(self):
+        self.videos[2]["ratings"] = {"test": {
+            "favorite": False, "rejected": True, "rating_music": 4, "rating_video": 3,
+            "genre_override": "Pop", "rated_at": 1,
+        }}
+        response = self.client.get("/play?favorite_only=true&exclude_rejected=true&genre_filter=Pop")
+        self.assertEqual(self.playlist(response), {"uhd"})
+        self.assertFalse(self.playlist(self.client.get("/play?min_rating_music=5")))
+        for page in [response, self.client.get("/rate?video_id=uhd")]:
+            self.assertNotIn(b"favorite", page.data)
+            self.assertNotIn(b"rejected", page.data)
+        form = {"csrf_token": "token", "favorite": "on", "rejected": "on", "genre": "Pop",
+                "rating_music": "5", "rating_video": "4"}
+        for url in ("/save_rating/uhd", "/save_play_rating/uhd"):
+            self.assertEqual(self.client.post(url, data=form).status_code, 302)
+            saved = self.gui.update_catalog_document.call_args.args[2]["ratings.test"]
+            self.assertEqual(saved, {"rating_music": 5, "rating_video": 4, "genre_override": "Pop",
+                                     "rated_at": 1, "updated_at": self.gui.firestore.SERVER_TIMESTAMP})
+
     def test_export_uses_same_filter(self):
         with patch.object(self.gui, "ingestion_get_youtube_service") as service:
             yt = service.return_value

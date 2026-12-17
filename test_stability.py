@@ -8,6 +8,7 @@ import audio_download
 import ingestion
 import migrate_ratings
 import ratings
+import remove_rating_flags
 from test_support import GuiTests
 
 
@@ -56,6 +57,8 @@ class MigrationTests(unittest.TestCase):
         self.migrate()
         saved = self.bump.call_args.args[2]["ratings.custom"]
         admin = {"role": "admin", "rating_key": "custom"}
+        self.assertNotIn("favorite", saved)
+        self.assertNotIn("rejected", saved)
         self.assertEqual(saved, dict(ratings.extract_user_rating(data, admin),
                                      updated_at=migrate_ratings.firestore.SERVER_TIMESTAMP))
         self.assertEqual(ratings.extract_user_rating(data, {"role": "user"}), {})
@@ -64,6 +67,49 @@ class MigrationTests(unittest.TestCase):
         self.migrate()
         self.bump.assert_not_called()
         self.assertEqual(ratings.effective_genre(data, ratings.extract_user_rating(data, admin)), "Pop")
+
+
+class RemoveRatingFlagsTests(unittest.TestCase):
+    def setUp(self):
+        self.db = Mock()
+        self.video = Mock()
+        self.video.to_dict.return_value = {
+            "favorite": False, "rejected": True, "genre": "Pop", "date_rated": 1,
+            "ratings": {
+                "other": {"favorite": True, "rating_music": 4, "genre_override": "Jazz"},
+                "user.key": {"rejected": False, "rated_at": 2, "rating_video": 5},
+            },
+        }
+        clean = Mock()
+        clean.to_dict.return_value = {"ratings": {"user": {"rating_music": 3}}}
+        self.db.collection.return_value.select.return_value.stream.return_value = [self.video, clean]
+        self.commit = self.enterContext(patch.object(remove_rating_flags, "commit_catalog_batch"))
+
+    def test_preview_counts_both_levels_without_writes(self):
+        counts = remove_rating_flags.cleanup(self.db)
+        self.assertEqual(counts["affected"], 1)
+        self.assertEqual(counts["legacy"], 2)
+        self.assertEqual(counts["favorite"], 2)
+        self.assertEqual(counts["rejected"], 2)
+        self.db.batch.assert_not_called()
+        self.commit.assert_not_called()
+
+    def test_apply_deletes_only_existing_leaf_fields_with_a_precondition(self):
+        remove_rating_flags.cleanup(self.db, apply=True)
+        self.db.write_option.assert_called_once_with(last_update_time=self.video.update_time)
+        paths = ["favorite", "rejected", "ratings.other.favorite", "ratings.`user.key`.rejected"]
+        batch = self.db.batch.return_value
+        batch.update.assert_called_once_with(
+            self.video.reference, dict.fromkeys(paths, ingestion.firestore.DELETE_FIELD),
+            option=self.db.write_option.return_value,
+        )
+        self.commit.assert_called_once_with(self.db, batch)
+
+    def test_clean_run_requires_no_commit(self):
+        self.video.to_dict.return_value = {"ratings": {"user": {"genre_override": "Pop"}}}
+        self.assertEqual(remove_rating_flags.cleanup(self.db, apply=True)["affected"], 0)
+        self.db.batch.assert_not_called()
+        self.commit.assert_not_called()
 
 
 class FilterTests(unittest.TestCase):
@@ -84,8 +130,9 @@ class FilterTests(unittest.TestCase):
 
     def test_redirect_whitelists_hidden_filters_and_preserves_false(self):
         self.assertEqual(ratings.play_filter_redirect({
-            "exclude_rejected_hidden": "false", "four_k_only_hidden": "true", "next_hidden": "/admin",
-        }), {"exclude_rejected": "false", "four_k_only": "true"})
+            "include_unrated_hidden": "false", "four_k_only_hidden": "true", "next_hidden": "/admin",
+            "exclude_rejected_hidden": "true", "favorite_only_hidden": "true",
+        }), {"include_unrated": "false", "four_k_only": "true"})
 
 
 class AuthenticationTests(GuiTests):

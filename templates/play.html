@@ -30,16 +30,8 @@
             </div>
             <div class="filter-row filter-row-bottom">
                 <div class="checkbox-group">
-                    <input type="checkbox" id="favorite_only" name="favorite_only" {% if filters.favorite_only %}checked{% endif %}>
-                    <label for="favorite_only">favorite_only</label>
-                </div>
-                <div class="checkbox-group">
                     <input type="checkbox" id="include_unrated" name="include_unrated" {% if filters.include_unrated %}checked{% endif %}>
                     <label for="include_unrated">include_unrated</label>
-                </div>
-                <div class="checkbox-group">
-                    <input type="checkbox" id="exclude_rejected" name="exclude_rejected" {% if filters.exclude_rejected %}checked{% endif %}>
-                    <label for="exclude_rejected">exclude_rejected</label>
                 </div>
                 <div class="checkbox-group">
                     <input type="checkbox" id="four_k_only" name="four_k_only" {% if filters.four_k_only %}checked{% endif %}>
@@ -118,12 +110,11 @@
             <input type="hidden" name="min_rating_music_hidden" value="{{ filters.min_rating_music }}">
             <input type="hidden" name="min_rating_video_hidden" value="{{ filters.min_rating_video }}">
             <input type="hidden" name="genre_filter_hidden" value="{{ filters.genre_filter }}">
-            <input type="hidden" name="favorite_only_hidden" value="{{ 'true' if filters.favorite_only else 'false' }}">
             <input type="hidden" name="four_k_only_hidden" value="{{ 'true' if filters.four_k_only else 'false' }}">
             <input type="hidden" name="include_unrated_hidden" value="{{ 'true' if filters.include_unrated else 'false' }}">
-            <input type="hidden" name="exclude_rejected_hidden" value="{{ 'true' if filters.exclude_rejected else 'false' }}">
 
-            {% with play_mode=true %}{% include "_rating_fields.html" %}{% endwith %}
+            {% include "_rating_fields.html" %}
+            <button type="submit" class="save-button">Save</button>
         </form>
         <div id="rating-status" role="status"></div>
 

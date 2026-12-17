@@ -26,19 +26,3 @@
         {% endfor %}
     </datalist>
 </div>
-
-{% if play_mode %}<div class="rating-flags-with-button">{% endif %}
-<div class="rating-flags">
-    <div class="checkbox-group">
-        <input type="checkbox" id="favorite" name="favorite" {% if video.favorite %}checked{% endif %}>
-        <label for="favorite">⭐ favorite</label>
-    </div>
-    <div class="checkbox-group">
-        <input type="checkbox" id="rejected" name="rejected" {% if video.rejected %}checked{% endif %}>
-        <label for="rejected">❌ rejected</label>
-    </div>
-</div>
-{% if play_mode %}
-    <button type="submit" class="save-button">Save</button>
-</div>
-{% endif %}

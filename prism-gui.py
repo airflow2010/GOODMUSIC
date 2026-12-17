@@ -654,8 +654,6 @@ def admin_mode():
         total_entries = len(videos)
 
         rated_count = 0
-        favorite_count = 0
-        rejected_count = 0
         genre_counts = {}
 
         for data in videos:
@@ -665,10 +663,6 @@ def admin_mode():
             rating = extract_user_rating(data, user)
             if rating.get("rated_at"):
                 rated_count += 1
-            if rating.get("favorite"):
-                favorite_count += 1
-            if rating.get("rejected"):
-                rejected_count += 1
 
             genre = effective_genre(data, rating) or "Unknown"
             genre_counts[genre] = genre_counts.get(genre, 0) + 1
@@ -680,10 +674,6 @@ def admin_mode():
             'total_entries': total_entries,
             'rated_count': rated_count,
             'rated_pct': calc_pct(rated_count, total_entries),
-            'favorite_count': favorite_count,
-            'favorite_pct': calc_pct(favorite_count, total_entries),
-            'rejected_count': rejected_count,
-            'rejected_pct': calc_pct(rejected_count, total_entries),
             'genre_stats': []
         }
 

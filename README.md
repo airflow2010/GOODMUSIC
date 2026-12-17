@@ -4,9 +4,9 @@ Build your own music video channel. Collect videos from Substack, YouTube playli
 
 ## 1. Using prism
 
-`/rate` picks an unrated video. Review the suggested genre, score music and video separately from 1 to 5, and optionally mark a favorite or reject the video. **Save & Next** records the decision. **Skip & Next** leaves it unrated.
+`/rate` picks an unrated video. Review the suggested genre and score music and video separately from 1 to 5. **Save & Next** records the decision. **Skip & Next** leaves it unrated.
 
-`/play` filters the catalog by genre, minimum scores, favorites, unrated videos, rejected videos and YouTube quality. **4K+ only** includes known resolutions of at least 2160p, including 8K. YouTube chooses the actual playback quality. Saving a rating keeps the player running. Apply the filters again to refresh the selection.
+`/play` filters the catalog by genre, minimum scores, unrated videos and YouTube quality. **4K+ only** includes known resolutions of at least 2160p, including 8K. YouTube chooses the actual playback quality. Saving a rating keeps the player running. Apply the filters again to refresh the selection.
 
 **Export** uses the current filtered playlist. Connect the desired YouTube account, select an existing playlist or name a new one and keep the tab open. The browser handles this authorization and skips existing video IDs. Playlist creation and inserts consume API quota.
 
@@ -100,7 +100,7 @@ Add test users while the consent screen is in testing mode. Google login require
 
 - `musicvideos/{video_id}` uses the YouTube ID as the document key. Global fields include `title`, `artist`, `track`, `source`, `genre`, `ai_model`, `genre_ai_fidelity`, `genre_ai_remarks`, `date_prism`, `date_youtube`, `date_substack` and `rand`. The integer `youtube_max_resolution` records the highest known resolution. Missing or null means unknown.
 - `users/{user_id}` holds the role, status, authentication provider and stable `rating_key`, plus account and activity metadata. `import_requests` holds suggestions and processing details.
-- `ratings.<rating_key>` on each video holds `rating_music`, `rating_video`, `favorite`, `rejected`, `rated_at`, `updated_at` and `genre_override`. The original rating date survives subsequent edits.
+- `ratings.<rating_key>` on each video holds `rating_music`, `rating_video`, `rated_at`, `updated_at` and `genre_override`. The original rating date survives subsequent edits.
 - **Every manual rating saves the approved genre**, including an unchanged AI suggestion. It takes precedence over the current AI classification for that reviewer. Reclassification and migration must preserve it. Only a new manual decision changes it. The database table highlights a difference only after trimming whitespace and ignoring case. See [AGENTS.md](AGENTS.md).
 - Administrators can still read legacy top-level ratings when their personal rating is absent. Existing reviewer keys take precedence over generated keys.
 
@@ -140,6 +140,8 @@ The backfill reads watch pages without downloading media or using Gemini. It ski
 Requests are sequential with a two-second default `--delay`. HTTP 429 triggers backoff. If all 25 lookups in a full batch fail, the script waits 10 minutes and checks a known video when available. A successful control check allows one batch retry before moving on. Continued access failures trigger waits of 30 and 60 minutes. Unresolved results cause a nonzero exit.
 
 ### Ratings and metadata
+
+When upgrading from a version with favorite and rejection flags, first deploy the updated app so new ratings omit both fields. Preview the cleanup with `python remove_rating_flags.py --project PROJECT_ID`. Add `--apply` to delete only `favorite` and `rejected` from the video and each reviewer’s rating. Rerun the preview to verify zero affected videos. If a concurrent edit interrupts a batch, rerun the cleanup.
 
 | Command | Effect |
 | --- | --- |

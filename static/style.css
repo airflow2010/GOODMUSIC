@@ -880,9 +880,14 @@ input[type="range"]::-moz-range-thumb {
     margin-bottom: 20px;
 }
 
-.rating-flags {
-    display: flex;
-    gap: 20px;
+#rating-form > .save-button {
+    align-self: end;
+    justify-self: end;
+    min-width: 100px;
+}
+
+.form-grid:has(.button-group) > div:has(#genre) {
+    grid-column: 1 / -1;
 }
 
 /* Login page */
@@ -1128,30 +1133,8 @@ input[type="range"]::-moz-range-thumb {
         max-width: 100%;
     }
 
-    .rating-flags {
-        flex-direction: row;
-        justify-content: center;
-        gap: 15px;
-        flex-wrap: wrap;
-    }
-
-    /* Wrapper for checkboxes and save button on play template */
-    .rating-flags-with-button {
-        display: flex;
-        flex-direction: row;
-        align-items: center;
-        justify-content: center;
-        gap: 15px;
-        flex-wrap: wrap;
-    }
-
-    .rating-flags-with-button .rating-flags {
-        gap: 15px;
-    }
-
-    .rating-flags-with-button button {
-        width: auto;
-        min-width: 100px;
+    #rating-form > .save-button {
+        justify-self: stretch;
     }
 
     /* Playlist controls - dropdown full width, buttons side by side */
@@ -1352,14 +1335,6 @@ input[type="range"]::-moz-range-thumb {
     .checkbox-group input[type="checkbox"] {
         transform: scale(1.8);
         margin-right: 8px;
-    }
-
-    /* Rating flags - keep in row even on small screens */
-    .rating-flags {
-        flex-direction: row;
-        gap: 15px;
-        justify-content: center;
-        flex-wrap: wrap;
     }
 
     /* Tables - even more compact */
