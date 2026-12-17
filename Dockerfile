@@ -21,7 +21,7 @@ RUN apt-get update \
 # Install production dependencies.
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY import_validation.py ingestion.py video_resolution.py prism-gui.py scrape_to_firestore.py ./
+COPY auth.py catalog_cache.py ratings.py import_validation.py ingestion.py video_resolution.py prism-gui.py scrape_to_firestore.py ./
 COPY templates/*.html ./templates/
 COPY static/style.css static/script.js static/prism_fullsize.png ./static/
 

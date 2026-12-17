@@ -4,6 +4,9 @@
 !.dockerignore
 !requirements.txt
 !ingestion.py
+!auth.py
+!catalog_cache.py
+!ratings.py
 !import_validation.py
 !video_resolution.py
 !prism-gui.py

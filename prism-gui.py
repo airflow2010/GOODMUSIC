@@ -1,7 +1,5 @@
 import os
-import math
 import json
-import base64
 import secrets
 import sys
 import subprocess
@@ -9,72 +7,56 @@ import select
 import signal
 import random
 import time
-import threading
-from functools import wraps
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit
 from typing import Optional
 
 from flask import Flask, render_template, request, redirect, url_for, Response, stream_with_context, session, g
-from werkzeug.exceptions import HTTPException, BadRequest, NotFound, ServiceUnavailable, TooManyRequests
+from werkzeug.exceptions import HTTPException, BadRequest, NotFound, ServiceUnavailable
 from werkzeug.middleware.proxy_fix import ProxyFix
-from werkzeug.security import check_password_hash
 from authlib.integrations.flask_client import OAuth
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
 import re
+
+import auth
+import catalog_cache
+from auth import (
+    USERS_COLLECTION, authenticate, current_user, get_client_ip, get_csrf_token,
+    requires_admin, requires_csrf, reserve_attempt,
+)
+from ratings import (
+    MUSIC_RATINGS, VIDEO_RATINGS, build_rating_update, collect_genres_for_user,
+    extract_user_rating, filter_videos, merge_user_rating, play_filters, rating_key_for_user_id,
+)
 from import_validation import parse_video_ids, publication_url, youtube_id
 from ingestion import (
-    fetch_playlist_video_ids, retry_read,
+    COLLECTION_NAME, fetch_playlist_video_ids, retry_read,
     get_youtube_service as ingestion_get_youtube_service,
     ingest_single_video,
     init_ai_model,
     init_firestore_db,
     AI_MODEL_NAME,
     get_gcp_secret,
-    read_db_version,
     commit_catalog_batch,
     update_catalog_document,
 )
 
 load_dotenv()
 
-COLLECTION_NAME = "musicvideos"
-USERS_COLLECTION = "users"
 IMPORT_REQUESTS_COLLECTION = "import_requests"
 
-CSRF_TOKEN_KEY = "_csrf_token"
-LOGIN_RATE_LIMIT = 10
-LOGIN_RATE_WINDOW_SECONDS = 600
 IMPORT_REQUEST_RATE_LIMIT = 10
 IMPORT_REQUEST_WINDOW_SECONDS = 3600
 MAX_IMPORT_PAYLOAD_LEN = 2000
 MAX_IMPORT_NOTES_LEN = 500
 MAX_IMPORT_VIDEO_IDS = 50
 
-RATE_LIMIT_BUCKETS = {}
-RATE_LIMIT_LOCK = threading.Lock()
-MAX_RATE_KEYS = 4096
-next_rate_cleanup = 0
-
-CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "3600"))
-CACHE_VERSION_CHECK_SECONDS = int(os.environ.get("CACHE_VERSION_CHECK_SECONDS", "5"))
-MUSICVIDEOS_CACHE = {
-    "videos": None,
-    "by_id": {},
-    "base_genres": set(),
-    "loaded_at": 0.0,
-    "version": None,
-    "last_version_check": 0.0,
-}
-CACHE_LOCK = threading.Lock()
-
 # --- Google OAuth Configuration (will be set later by reading client_secret.json)---
 GOOGLE_CLIENT_ID = None
 GOOGLE_CLIENT_SECRET = None
-GOOGLE_AUTH_ENABLED = False
 
 # Determine absolute path to client_secret.json to ensure it's found regardless of CWD
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -262,336 +244,8 @@ def check_firestore_access(db_client):
         sys.exit(1)
 
 
-def get_client_ip() -> str:
-    return request.remote_addr or "unknown"
-
-
-def get_csrf_token() -> str:
-    token = session.get(CSRF_TOKEN_KEY)
-    if not token:
-        token = secrets.token_urlsafe(32)
-        session[CSRF_TOKEN_KEY] = token
-    return token
-
-
-def validate_csrf() -> bool:
-    token = session.get(CSRF_TOKEN_KEY)
-    if not token:
-        return False
-    submitted = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
-    if not submitted:
-        return False
-    return secrets.compare_digest(token.encode(), submitted.encode())
-
-
-def reserve_attempt(keys, limit, window):
-    """Reserve all dimensions together. Only successful Basic logins release early."""
-    global next_rate_cleanup
-    with RATE_LIMIT_LOCK:
-        now = time.monotonic()
-        if now >= next_rate_cleanup:
-            for key, bucket in list(RATE_LIMIT_BUCKETS.items()):
-                if not bucket or bucket[-1] <= now:
-                    del RATE_LIMIT_BUCKETS[key]
-            next_rate_cleanup = now + 60
-        missing = 0
-        retry = 0
-        for key in keys:
-            bucket = RATE_LIMIT_BUCKETS.get(key)
-            if bucket is None:
-                missing += 1
-                continue
-            bucket[:] = [expiry for expiry in bucket if expiry > now]
-            if len(bucket) >= limit:
-                retry = max(retry, math.ceil(bucket[0] - now))
-        if retry or len(RATE_LIMIT_BUCKETS) + missing > MAX_RATE_KEYS:
-            raise TooManyRequests(retry_after=retry or 60)
-        expiry = now + window
-        for key in keys:
-            RATE_LIMIT_BUCKETS.setdefault(key, []).append(expiry)
-        return expiry
-
-
-def authenticate_basic_request():
-    auth = request.authorization
-    if not auth or auth.type != "basic":
-        return None
-    username = auth.username or ""
-    keys = (f"login:ip:{get_client_ip()}", f"login:user:{username[:320]}")
-    expiry = reserve_attempt(keys, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS)
-    user = resolve_basic_user(username, auth.password)
-    if user:
-        with RATE_LIMIT_LOCK:
-            for key in keys:
-                bucket = RATE_LIMIT_BUCKETS.get(key, [])
-                if expiry in bucket:
-                    bucket.remove(expiry)
-                    if not bucket:
-                        del RATE_LIMIT_BUCKETS[key]
-        if session.get("basic_user") != username:
-            session.clear()
-            session.update(basic_user=username, prefer_legacy=True)
-    return user
-
-
-def _normalize_cache_timestamp(value):
-    if value is firestore.SERVER_TIMESTAMP:
-        return datetime.now(timezone.utc)
-    return value
-
-def ensure_musicvideos_cache(db, force_reload: bool = False):
-    """Serialize checks and reloads, publishing only complete snapshots."""
-    global MUSICVIDEOS_CACHE
-    with CACHE_LOCK:
-        cache = MUSICVIDEOS_CACHE
-        now = time.monotonic()
-        cold = cache["videos"] is None
-        expired = now - cache["loaded_at"] >= CACHE_TTL_SECONDS
-        due = now - cache["last_version_check"] >= CACHE_VERSION_CHECK_SECONDS
-        if not force_reload and now < cache.get("retry_at", 0):
-            if cold:
-                raise ServiceUnavailable("Video catalog temporarily unavailable.")
-            return cache
-        if not (force_reload or cold or expired or due or cache["version"] is None):
-            return cache
-        try:
-            # Read before streaming so a concurrent write can never make an
-            # older snapshot look newer than its contents.
-            version = read_db_version(db)
-            if not (force_reload or cold or expired) and version == cache["version"]:
-                cache["last_version_check"] = now
-                return cache
-            videos = []
-            by_id = {}
-            genres = set()
-            for doc in db.collection(COLLECTION_NAME).stream():
-                if not doc.exists:
-                    continue
-                video = doc.to_dict() or {}
-                video["video_id"] = doc.id
-                videos.append(video)
-                by_id[doc.id] = video
-                if video.get("genre"):
-                    genres.add(video["genre"])
-        except Exception as exc:
-            print(f"Failed to refresh video catalog: {type(exc).__name__}")
-            cache["retry_at"] = time.monotonic() + CACHE_VERSION_CHECK_SECONDS
-            if cold:
-                raise ServiceUnavailable("Video catalog temporarily unavailable.") from exc
-            return cache
-
-        MUSICVIDEOS_CACHE = {
-            "videos": videos, "by_id": by_id, "base_genres": genres,
-            "loaded_at": time.monotonic(), "last_version_check": now, "version": version,
-        }
-        return MUSICVIDEOS_CACHE
-
-
-def invalidate_catalog_cache():
-    with CACHE_LOCK:
-        MUSICVIDEOS_CACHE["version"] = None
-        MUSICVIDEOS_CACHE.pop("retry_at", None)
-
-
-def apply_catalog_change(video_id, version, *, new_video=None, rating_key=None, rating=None):
-    """Apply exactly the next committed change, or require a reload on the next read."""
-    with CACHE_LOCK:
-        cache = MUSICVIDEOS_CACHE
-        current = cache["version"]
-        if cache["videos"] is None or current is None:
-            return
-        if version is not None and version <= current:
-            return  # A newer reload already includes this write.
-        if version != current + 1:
-            cache["version"] = None
-            return
-        video = cache["by_id"].get(video_id)
-        if new_video is not None and video is None:
-            video = dict(new_video, video_id=video_id)
-            video["date_prism"] = _normalize_cache_timestamp(video.get("date_prism"))
-            cache["by_id"][video_id] = video
-            cache["videos"].append(video)
-            if video.get("genre"):
-                cache["base_genres"].add(video["genre"])
-        elif rating_key and rating and video is not None:
-            ratings = dict(video.get("ratings") or {})
-            ratings[rating_key] = {k: _normalize_cache_timestamp(v) for k, v in rating.items()}
-            video["ratings"] = ratings
-        else:
-            cache["version"] = None
-            return
-        cache["version"] = version
-
-
-def collect_genres_for_user(videos: list, user: dict, base_genres: Optional[set] = None) -> list:
-    unique_genres = set(base_genres or [])
-    for video_data in videos:
-        rating = extract_user_rating(video_data, user)
-        if rating.get("genre_override"):
-            unique_genres.add(rating.get("genre_override"))
-    unique_genres.discard("Unknown")
-    return sorted(unique_genres)
-
-def get_cached_video(db, video_id: str) -> Optional[dict]:
-    cache = ensure_musicvideos_cache(db)
-    return cache.get("by_id", {}).get(video_id)
-
-def rating_key_for_user_id(user_id: str) -> str:
-    token = base64.urlsafe_b64encode(user_id.encode("utf-8")).decode("ascii").rstrip("=")
-    return token or "user"
-
-
-def get_user_doc(user_id: str) -> Optional[dict]:
-    if not db:
-        return None
-    doc = db.collection(USERS_COLLECTION).document(user_id).get()
-    return doc.to_dict() if doc.exists else None
-
-
-def ensure_user_record(
-    user_id: str,
-    role: str,
-    auth_provider: str,
-    email: Optional[str] = None,
-) -> Optional[dict]:
-    if not db:
-        return None
-    doc_ref = db.collection(USERS_COLLECTION).document(user_id)
-    doc = doc_ref.get()
-    data = doc.to_dict() if doc.exists else {}
-    rating_key = data.get("rating_key") or rating_key_for_user_id(user_id)
-    if data.get("status", "active") != "active":
-        return data
-    provider = data.get("auth_provider")
-    if auth_provider == "google" and user_id != ADMIN_USER and provider not in (None, "google", "any"):
-        # A matching email alone does not link a Basic-only account.
-        return None
-    update = {
-        "rating_key": rating_key,
-        "role": role,
-        "status": "active",
-        "auth_provider": provider or auth_provider,
-    }
-    if email:
-        update["email"] = email
-    if not doc.exists:
-        update["created_at"] = firestore.SERVER_TIMESTAMP
-    changes = {key: value for key, value in update.items() if data.get(key) != value}
-    if changes:
-        doc_ref.set(changes, merge=True)
-        data.update(changes)
-    return data
-
-
-def build_user_context(user_id: str, auth_provider: str, user_doc: Optional[dict], default_role: str) -> Optional[dict]:
-    if not user_doc or user_doc.get("status", "active") != "active":
-        return None
-    rating_key = user_doc.get("rating_key") or rating_key_for_user_id(user_id)
-    role = (user_doc or {}).get("role") or default_role
-    return {"id": user_id, "role": role, "auth_provider": auth_provider, "rating_key": rating_key}
-
-
-def resolve_basic_user(username: str, password: str) -> Optional[dict]:
-    if not username or not password or "/" in username or len(username) > 320:
-        return None
-    if username == ADMIN_USER:
-        if not secrets.compare_digest(password.encode(), ADMIN_PASSWORD.encode()):
-            return None
-        user_doc = ensure_user_record(
-            username,
-            role="admin",
-            auth_provider="basic",
-        )
-        return build_user_context(username, "basic", user_doc, default_role="admin")
-
-    user_doc = get_user_doc(username)
-    if not user_doc:
-        return None
-    if user_doc.get("auth_provider") not in ("basic", "any"):
-        return None
-    stored_hash = user_doc.get("password_hash")
-    if not stored_hash or not check_password_hash(stored_hash, password):
-        return None
-    return build_user_context(username, "basic", dict(user_doc, role="user"), default_role="user")
-
-
-def resolve_google_user(email: str) -> Optional[dict]:
-    user_doc = ensure_user_record(
-        email, role="admin" if email == ADMIN_USER else "user",
-        auth_provider="google", email=email,
-    )
-    return build_user_context(email, "google", user_doc, default_role="user")
-
-
-def resolve_request_user() -> Optional[dict]:
-    email = session.get("google_user")
-    if email:
-        # Only the OAuth callback may register users. Recheck access on every request.
-        doc = get_user_doc(email) if GOOGLE_AUTH_ENABLED else None
-        if doc and (email == ADMIN_USER or doc.get("auth_provider") in ("google", "any")):
-            user = build_user_context(email, "google", doc, default_role="user")
-            if user:
-                user["role"] = "admin" if email == ADMIN_USER else "user"
-                return user
-        session.clear()
-        session["google_attempted"] = True
-        return None
-    return authenticate_basic_request()
-
-
-def current_user() -> dict:
-    user = getattr(g, "current_user", None)
-    if not user:
-        raise RuntimeError("User context missing for authenticated route.")
-    return user
-
-
-LAST_SEEN_INTERVAL = timedelta(minutes=15)
-
-
-def touch_user_activity(user: dict) -> None:
-    if not db or not user:
-        return
-    now = datetime.now(timezone.utc)
-    session_key = f"last_seen_at:{user.get('id')}"
-    last_seen_str = session.get(session_key)
-    if last_seen_str:
-        try:
-            last_seen = datetime.fromisoformat(last_seen_str)
-            if last_seen.tzinfo is None:
-                last_seen = last_seen.replace(tzinfo=timezone.utc)
-            if now - last_seen < LAST_SEEN_INTERVAL:
-                return
-        except ValueError:
-            pass
-    try:
-        db.collection(USERS_COLLECTION).document(user["id"]).update(
-            {"last_seen_at": firestore.SERVER_TIMESTAMP}
-        )
-        session[session_key] = now.isoformat()
-    except Exception as e:
-        print(f"⚠️  Failed to update user activity: {type(e).__name__}")
-
-
 # Perform checks before initializing the app
 check_prerequisites()
-
-# --- Rating Descriptions ---
-MUSIC_RATINGS = {
-    5: "5️⃣ 🤩 Masterpiece",
-    4: "4️⃣ 🙂 Strong",
-    3: "3️⃣ 😐 Decent",
-    2: "2️⃣ 🥱 Weak",
-    1: "1️⃣ 😖 Awful",
-}
-
-VIDEO_RATINGS = {
-    5: "5️⃣ 🤩 Visionary",
-    4: "4️⃣ 🙂 Creative",
-    3: "3️⃣ 😐 OK",
-    2: "2️⃣ 🥱 Meh",
-    1: "1️⃣ 😖 Unwatchable",
-}
 
 # --- Flask App Initialization ---
 app = Flask(__name__)
@@ -623,7 +277,7 @@ if ADMIN_USER and GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
         server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
         client_kwargs={'scope': 'openid email', 'default_timeout': 20}
     )
-GOOGLE_AUTH_ENABLED = bool(google)
+login = auth.Auth(db, ADMIN_USER, ADMIN_PASSWORD, bool(google))
 
 
 @app.context_processor
@@ -703,52 +357,6 @@ def stream_import(generate):
 
 
 # --- Auth Decorator ---
-def authenticate():
-    """Sends a 401 response that enables basic auth."""
-    return Response(
-    'Could not verify your access level for that URL.\n'
-    'You have to login with proper credentials', 401,
-    {'WWW-Authenticate': 'Basic realm="Login Required"'})
-
-def requires_auth(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        user = resolve_request_user()
-        if user:
-            g.current_user = user
-            touch_user_activity(user)
-            return f(*args, **kwargs)
-
-        if request.path.startswith("/api/") or request.accept_mimetypes.best == "application/json":
-            return {"error": "Sign-in required."}, 401
-        if GOOGLE_AUTH_ENABLED and not session.get('prefer_legacy'):
-            if session.get('google_attempted'):
-                return Response(f"Access denied. Please sign in again.<br><a href='{url_for('login_google')}'>Try again</a><br>or <a href='{url_for('login_legacy')}'>Legacy Login</a>", 403)
-
-            return redirect(url_for('login_google'))
-
-        return authenticate()
-    return decorated
-
-def requires_admin(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        user = current_user()
-        if user.get("role") != "admin":
-            return Response("Access Denied: Admin privileges required.", 403)
-        return f(*args, **kwargs)
-    return decorated
-
-
-def requires_csrf(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            if not validate_csrf():
-                return Response("CSRF validation failed.", 403)
-        return f(*args, **kwargs)
-    return decorated
-
 # --- Helper Functions ---
 def extract_index_error_info(error: Exception):
     """Return dict with info when Firestore reports a missing composite index."""
@@ -820,7 +428,7 @@ def delete_user_and_ratings(user_id: str, *, expected_update_time=None) -> dict:
             for ref in group:
                 batch.update(ref, {field: firestore.DELETE_FIELD})
             commit_catalog_batch(db, batch)
-            invalidate_catalog_cache()
+            catalog_cache.invalidate_catalog_cache()
             result["ratings_removed"] += len(group)
 
         requests = db.collection(IMPORT_REQUESTS_COLLECTION)
@@ -845,132 +453,13 @@ def delete_user_and_ratings(user_id: str, *, expected_update_time=None) -> dict:
     return result
 
 
-def coerce_int(value, default):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def legacy_rating_from_video(video_data: dict) -> dict:
-    if not video_data or not video_data.get("date_rated"):
-        return {}
-    rating = {
-        "rating_music": video_data.get("rating_music", 3),
-        "rating_video": video_data.get("rating_video", 3),
-        "favorite": bool(video_data.get("favorite", False)),
-        "rejected": bool(video_data.get("rejected", False)),
-        "rated_at": video_data.get("date_rated"),
-    }
-    if video_data.get("genre"):
-        rating["genre_override"] = video_data.get("genre")
-    return rating
-
-
-def extract_user_rating(video_data: dict, user: dict) -> dict:
-    ratings = (video_data or {}).get("ratings") or {}
-    rating = ratings.get(user.get("rating_key")) or {}
-    if not rating and user.get("role") == "admin":
-        rating = legacy_rating_from_video(video_data)
-    return rating
-
-
-def merge_user_rating(video_data: dict, user: dict) -> dict:
-    rating = extract_user_rating(video_data, user)
-    merged = dict(video_data or {})
-    merged["rating_music"] = coerce_int(rating.get("rating_music", 3), 3)
-    merged["rating_video"] = coerce_int(rating.get("rating_video", 3), 3)
-    merged["favorite"] = bool(rating.get("favorite", False))
-    merged["rejected"] = bool(rating.get("rejected", False))
-    merged["date_rated"] = rating.get("rated_at")
-    merged["genre_ai"] = video_data.get("genre") if video_data else None
-    merged["genre_override"] = rating.get("genre_override")
-    merged["genre"] = rating.get("genre_override") or (video_data or {}).get("genre")
-    return merged
-
-
-def build_rating_update(video_data: dict, user: dict, form) -> dict:
-    if not video_data:
-        raise NotFound("Video not found.")
-    existing_rating = extract_user_rating(video_data, user)
-
-    submitted_genre = (form.get("genre") or "").strip()
-    if len(submitted_genre) > 128:
-        raise BadRequest("Genre too long.")
-    if any(form.get(key) not in {"1", "2", "3", "4", "5"} for key in ("rating_music", "rating_video")):
-        raise BadRequest("Ratings must be between 1 and 5.")
-    if not submitted_genre:
-        submitted_genre = (video_data.get("genre") or "Unknown").strip() or "Unknown"
-
-    rated_at = existing_rating.get("rated_at") or firestore.SERVER_TIMESTAMP
-    rating_data = {
-        "rating_music": int(form["rating_music"]),
-        "rating_video": int(form["rating_video"]),
-        "favorite": "favorite" in form,
-        "rejected": "rejected" in form,
-        "rated_at": rated_at,
-        "updated_at": firestore.SERVER_TIMESTAMP,
-        "genre_override": submitted_genre,
-    }
-    return rating_data
-
-
-def play_filters(source, is_form):
-    """Read checkboxes from form submissions or the redirect query string."""
-    def checked(name, default="false"):
-        if is_form:
-            return name in source
-        return source.get(name, default).lower() == "true"
-
-    return {
-        "min_rating_music": source.get("min_rating_music", 3, type=int),
-        "min_rating_video": source.get("min_rating_video", 3, type=int),
-        "genre_filter": source.get("genre_filter", "All"),
-        "favorite_only": checked("favorite_only"),
-        "four_k_only": checked("four_k_only"),
-        "include_unrated": checked("include_unrated"),
-        "exclude_rejected": checked("exclude_rejected", "true"),
-    }
-
-
 def get_filtered_videos_list(db, filters, user, videos: Optional[list] = None):
     """Reusable function to filter videos based on user-specific criteria."""
     try:
-        candidate_videos = []
         if videos is None:
-            cache = ensure_musicvideos_cache(db)
+            cache = catalog_cache.ensure_musicvideos_cache(db)
             videos = cache.get("videos") or []
-        for video_data in videos:
-            if not video_data:
-                continue
-            if filters.get("four_k_only") and coerce_int(video_data.get("youtube_max_resolution"), 0) < 2160:
-                continue
-            rating = extract_user_rating(video_data, user)
-            rated_at = rating.get("rated_at")
-            rating_music = coerce_int(rating.get("rating_music", 3), 3)
-            rating_video = coerce_int(rating.get("rating_video", 3), 3)
-            favorite = bool(rating.get("favorite", False))
-            rejected = bool(rating.get("rejected", False))
-            effective_genre = rating.get("genre_override") or video_data.get("genre")
-
-            if filters["exclude_rejected"] and rejected:
-                continue
-            if filters["favorite_only"] and not favorite:
-                continue
-            if filters["genre_filter"] != "All" and effective_genre != filters["genre_filter"]:
-                continue
-
-            if rated_at:
-                if rating_music < filters["min_rating_music"]:
-                    continue
-                if rating_video < filters["min_rating_video"]:
-                    continue
-                candidate_videos.append(merge_user_rating(video_data, user))
-            elif filters["include_unrated"]:
-                candidate_videos.append(merge_user_rating(video_data, user))
-
-        candidate_videos.sort(key=lambda x: (str(x.get("artist") or "").lower(), str(x.get("track") or "").lower()))
-        return candidate_videos, None
+        return filter_videos(videos, filters, user), None
     except ServiceUnavailable:
         raise
     except Exception as e:
@@ -1013,7 +502,7 @@ def login_google():
         print("⚠️  Google Login requested but 'google' client is not initialized.")
         return redirect(url_for('index'))
 
-    reserve_attempt((f"login_google:ip:{get_client_ip()}",), LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SECONDS)
+    reserve_attempt((f"login_google:ip:{get_client_ip()}",), auth.LOGIN_RATE_LIMIT, auth.LOGIN_RATE_WINDOW_SECONDS)
 
     extra_params = {"prompt": "select_account"} if session.get("google_user") else {}
     session.clear()
@@ -1036,7 +525,7 @@ def auth_google_callback():
         email = info.get("email")
         verified = info.get("email_verified")
         if (isinstance(email, str) and "@" in email and "/" not in email and len(email) <= 320
-                and (verified is True or verified == "true") and resolve_google_user(email)):
+                and (verified is True or verified == "true") and login.resolve_google_user(email)):
             session.clear()
             session["google_user"] = email
             return redirect(url_for("index"))
@@ -1051,7 +540,7 @@ def auth_google_callback():
 def login_legacy():
     session.clear()
     session['prefer_legacy'] = True
-    if authenticate_basic_request():
+    if login.authenticate_basic_request():
         return redirect(url_for('rating_mode'))
     return authenticate()
 
@@ -1074,14 +563,14 @@ def index():
     """
     Landing page. Redirects to app if logged in, else shows login page.
     """
-    if resolve_request_user():
+    if login.resolve_request_user():
         return redirect(url_for('rating_mode'))
 
-    return render_template("login.html", google_enabled=GOOGLE_AUTH_ENABLED)
+    return render_template("login.html", google_enabled=login.google_enabled)
 
 
 @app.route("/rate", methods=['GET'])
-@requires_auth
+@login.requires_auth
 def rating_mode():
     """
     Presents a random, unrated music video to the user.
@@ -1098,7 +587,7 @@ def rating_mode():
 
     # Fetch genres and unrated videos in one pass using the cache.
     try:
-        cache = ensure_musicvideos_cache(db)
+        cache = catalog_cache.ensure_musicvideos_cache(db)
         videos = cache.get("videos") or []
         base_genres = cache.get("base_genres") or set()
         unique_genres = set(base_genres)
@@ -1140,7 +629,7 @@ def rating_mode():
 
 
 @app.route('/play', methods=['GET', 'POST'])
-@requires_auth
+@login.requires_auth
 @requires_csrf
 def playing_mode():
     """
@@ -1157,7 +646,7 @@ def playing_mode():
 
     current_filters = play_filters(source, request.method == 'POST')
 
-    cache = ensure_musicvideos_cache(db)
+    cache = catalog_cache.ensure_musicvideos_cache(db)
     cached_videos = cache.get("videos") or []
     filtered_videos, index_error = get_filtered_videos_list(db, current_filters, user, videos=cached_videos)
 
@@ -1199,7 +688,7 @@ def playing_mode():
     )
 
 @app.route("/admin")
-@requires_auth
+@login.requires_auth
 def admin_mode():
     """
     Secret admin page with database statistics.
@@ -1212,7 +701,7 @@ def admin_mode():
 
     try:
         # Fetch all documents from cache to calculate stats.
-        cache = ensure_musicvideos_cache(db)
+        cache = catalog_cache.ensure_musicvideos_cache(db)
         videos = cache.get("videos") or []
         total_entries = len(videos)
 
@@ -1348,7 +837,7 @@ def admin_mode():
 
 
 @app.route("/admin/database")
-@requires_auth
+@login.requires_auth
 @requires_admin
 def admin_database():
     """Admin database view with sortable, filterable table."""
@@ -1366,7 +855,7 @@ def admin_database():
         return str(value)
 
     try:
-        cache = ensure_musicvideos_cache(db)
+        cache = catalog_cache.ensure_musicvideos_cache(db)
         videos = cache.get("videos") or []
         rows = []
         for data in videos:
@@ -1427,7 +916,7 @@ def admin_database():
 
 
 @app.route("/request-import", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_csrf
 def request_import():
     """Allow non-admin users to suggest new imports for review."""
@@ -1464,7 +953,7 @@ def request_import():
 
 
 @app.route("/admin/import-request/<string:request_id>", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def update_import_request(request_id):
@@ -1490,7 +979,7 @@ def update_import_request(request_id):
 
 
 @app.route("/admin/users/delete", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def delete_user():
@@ -1502,7 +991,7 @@ def delete_user():
     if not user_id:
         return redirect(url_for("admin_mode", user_message="Missing user id."))
 
-    user_doc = get_user_doc(user_id)
+    user_doc = login.get_user_doc(user_id)
     if not user_doc:
         return redirect(url_for("admin_mode", user_message="User not found."))
 
@@ -1518,7 +1007,7 @@ def delete_user():
 
 
 @app.route("/admin/users/self-delete", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_csrf
 def delete_own_account():
     """Allow non-admin users to delete their own account and ratings."""
@@ -1541,7 +1030,7 @@ def delete_own_account():
 
 
 @app.route("/admin/users/purge", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def purge_inactive_users():
@@ -1579,7 +1068,7 @@ def purge_inactive_users():
     msg = f"Deleted {deleted} inactive users; removed {removed} rating entries."
     return redirect(url_for("admin_mode", user_message=msg, inactive_days=days))
 @app.route("/skip_video", methods=['POST'])
-@requires_auth
+@login.requires_auth
 @requires_csrf
 def skip_video():
     """
@@ -1598,16 +1087,16 @@ def skip_video():
     return redirect(url_for('playing_mode', **{k: v for k, v in filters.items() if v is not None}))
 
 def save_video_rating(video_id, user, form):
-    video = get_cached_video(db, video_id)
+    video = catalog_cache.get_cached_video(db, video_id)
     rating = build_rating_update(video, user, form)
     key = user["rating_key"]
     ref = db.collection(COLLECTION_NAME).document(video_id)
     version = update_catalog_document(db, ref, {f"ratings.{key}": rating})
-    apply_catalog_change(video_id, version, rating_key=key, rating=rating)
+    catalog_cache.apply_catalog_change(video_id, version, rating_key=key, rating=rating)
 
 
 @app.route("/save_rating/<string:video_id>", methods=['POST'])
-@requires_auth
+@login.requires_auth
 @requires_csrf
 def save_rating(video_id):
     """
@@ -1628,7 +1117,7 @@ def save_rating(video_id):
     return redirect(url_for('rating_mode'))
 
 @app.route("/save_play_rating/<string:video_id>", methods=['POST'])
-@requires_auth
+@login.requires_auth
 @requires_csrf
 def save_play_rating(video_id):
     """Keep the player running for AJAX saves. Plain forms return to the filtered playlist."""
@@ -1666,7 +1155,7 @@ def save_play_rating(video_id):
     return redirect(url_for('playing_mode', **{k: v for k, v in filters.items() if v is not None}))
 
 @app.route("/api/youtube_info")
-@requires_auth
+@login.requires_auth
 @requires_admin
 def api_youtube_info():
     """Returns the connected YouTube channel and list of playlists."""
@@ -1694,7 +1183,7 @@ def api_youtube_info():
         return {"error": "YouTube unavailable."}, 503
 
 @app.route("/export_playlist", methods=['POST'])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def export_playlist():
@@ -1767,7 +1256,7 @@ def export_playlist():
     return redirect(url_for('playing_mode', export_message=msg, **filters))
 
 @app.route("/admin/import-playlist", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def import_playlist():
@@ -1819,7 +1308,7 @@ def import_playlist():
             title = result.get("title") or ""
             if status == "added":
                 added += 1
-                apply_catalog_change(vid, result["version"], new_video=result["data"])
+                catalog_cache.apply_catalog_change(vid, result["version"], new_video=result["data"])
                 yield f"[{idx}/{total}] ✅ Added {vid} {title}\n"
             elif status == "exists":
                 exists += 1
@@ -1836,7 +1325,7 @@ def import_playlist():
     return stream_import(generate)
 
 @app.route("/admin/import-video", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def import_video():
@@ -1872,7 +1361,7 @@ def import_video():
             title = result.get("title") or ""
             if status == "added":
                 added += 1
-                apply_catalog_change(vid, result["version"], new_video=result["data"])
+                catalog_cache.apply_catalog_change(vid, result["version"], new_video=result["data"])
                 yield f"[{idx}/{total}] ✅ Added {vid} {title}\n"
             elif status == "exists":
                 exists += 1
@@ -1935,7 +1424,7 @@ def scraper_progress(cmd, *, idle_timeout=600):
 
 
 @app.route("/admin/run-scraper", methods=["POST"])
-@requires_auth
+@login.requires_auth
 @requires_admin
 @requires_csrf
 def run_scraper():

@@ -98,12 +98,11 @@ def run(browser, width):
     with ExitStack() as cleanup:
         cleanup.enter_context(patch.object(gui.random, "choice", side_effect=lambda values: values[0]))
         cleanup.enter_context(patch.object(gui.time, "perf_counter", return_value=1.0))
-        for key, value in {
-            "GOOGLE_AUTH_ENABLED": True, "GOOGLE_CLIENT_ID": "offline", "google": google,
-            "ADMIN_USER": "test@example.com", "db": db, "ensure_musicvideos_cache": Mock(return_value=cache),
-            "apply_catalog_change": Mock(), "update_catalog_document": Mock(return_value=1),
-        }.items():
-            cleanup.enter_context(patch.object(gui, key, value))
+        cleanup.enter_context(patch.multiple(gui.login, db=db, google_enabled=True, admin_user="test@example.com"))
+        cleanup.enter_context(patch.multiple(gui, GOOGLE_CLIENT_ID="offline", google=google, db=db,
+                                             update_catalog_document=Mock(return_value=1)))
+        cleanup.enter_context(patch.multiple(gui.catalog_cache, ensure_musicvideos_cache=Mock(return_value=cache),
+                                             apply_catalog_change=Mock()))
         page = browser.new_page(viewport={"width": width, "height": 900}, service_workers="block")
         cleanup.callback(page.close)
         page.set_default_timeout(5000)

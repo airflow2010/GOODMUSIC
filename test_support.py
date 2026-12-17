@@ -36,4 +36,6 @@ class GuiTests(unittest.TestCase):
 
     def setUp(self):
         self.db = self.enterContext(patch.object(self.gui, "db"))
+        self.enterContext(patch.object(self.gui.login, "db", self.db))
+        self.enterContext(patch.object(self.gui.auth, "RATE_LIMIT_BUCKETS", {}))
         self.bump = self.enterContext(patch.object(self.gui, "commit_catalog_batch"))

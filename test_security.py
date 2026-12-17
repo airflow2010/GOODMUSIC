@@ -33,7 +33,7 @@ class LoginTests(GuiTests):
         super().setUp()
         self.client = self.gui.app.test_client()
         self.google = self.enterContext(patch.object(self.gui, "google"))
-        self.enterContext(patch.object(self.gui, "GOOGLE_AUTH_ENABLED", True))
+        self.enterContext(patch.object(self.gui.login, "google_enabled", True))
         self.user = self.db.collection.return_value.document.return_value
         self.email = "listener@example.com"
 
@@ -72,9 +72,9 @@ class LoginTests(GuiTests):
         self.user.get.return_value.to_dict.return_value = data
         with self.gui.app.test_request_context():
             self.gui.session["google_user"] = self.email
-            self.assertEqual(self.gui.resolve_request_user()["role"], "user")
+            self.assertEqual(self.gui.login.resolve_request_user()["role"], "user")
             data["status"] = "disabled"
-            self.assertIsNone(self.gui.resolve_request_user())
+            self.assertIsNone(self.gui.login.resolve_request_user())
             self.assertNotIn("google_user", self.gui.session)
         self.user.set.assert_not_called()
 
@@ -94,20 +94,20 @@ class LoginTests(GuiTests):
 
     def test_admin_requires_configured_credentials(self):
         self.user.get.return_value.exists = False
-        self.assertIsNone(self.gui.resolve_basic_user("tester", "bad"))
-        self.assertEqual(self.gui.resolve_basic_user("tester", "test")["role"], "admin")
+        self.assertIsNone(self.gui.login.resolve_basic_user("tester", "bad"))
+        self.assertEqual(self.gui.login.resolve_basic_user("tester", "test")["role"], "admin")
 
 
 class RateTests(GuiTests):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.object(self.gui, "RATE_LIMIT_BUCKETS", {}))
-        self.enterContext(patch.object(self.gui, "next_rate_cleanup", 0))
-        self.enterContext(patch.object(self.gui, "GOOGLE_AUTH_ENABLED", False))
+        self.enterContext(patch.object(self.gui.auth, "RATE_LIMIT_BUCKETS", {}))
+        self.enterContext(patch.object(self.gui.auth, "next_rate_cleanup", 0))
+        self.enterContext(patch.object(self.gui.login, "google_enabled", False))
 
     def test_limit_is_shared_across_routes_and_ignores_forwarded_headers_locally(self):
         client = self.gui.app.test_client()
-        with patch.object(self.gui, "LOGIN_RATE_LIMIT", 1):
+        with patch.object(self.gui.auth, "LOGIN_RATE_LIMIT", 1):
             self.assertEqual(client.get("/login/legacy", auth=("tester", "bad")).status_code, 401)
             response = client.get("/rate", auth=("other", "bad"), headers={"X-Forwarded-For": "192.0.2.1"})
             self.assertEqual(response.status_code, 429)
@@ -118,34 +118,34 @@ class RateTests(GuiTests):
 
         def attempt(_):
             try:
-                self.gui.reserve_attempt(("ip", "user"), 5, 60)
+                self.gui.auth.reserve_attempt(("ip", "user"), 5, 60)
                 return True
-            except self.gui.TooManyRequests:
+            except self.gui.auth.TooManyRequests:
                 return False
 
         with patch.object(self.gui.time, "monotonic", return_value=100) as clock:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 self.assertEqual(sum(pool.map(attempt, range(50))), 5)
-            with patch.object(self.gui, "MAX_RATE_KEYS", 2):
-                with self.assertRaises(self.gui.TooManyRequests):
-                    self.gui.reserve_attempt(("new",), 5, 60)
+            with patch.object(self.gui.auth, "MAX_RATE_KEYS", 2):
+                with self.assertRaises(self.gui.auth.TooManyRequests):
+                    self.gui.auth.reserve_attempt(("new",), 5, 60)
                 clock.return_value += 61
-                self.gui.reserve_attempt(("new",), 5, 60)
-                self.assertEqual(list(self.gui.RATE_LIMIT_BUCKETS), ["new"])
+                self.gui.auth.reserve_attempt(("new",), 5, 60)
+                self.assertEqual(list(self.gui.auth.RATE_LIMIT_BUCKETS), ["new"])
 
     def test_successful_logins_do_not_consume_quota(self):
         self.db.collection.return_value.document.return_value.get.return_value.exists = False
         with self.gui.app.test_request_context(headers={"Authorization": "Basic dGVzdGVyOnRlc3Q="}):
-            self.assertEqual(self.gui.resolve_request_user()["role"], "admin")
-        self.assertFalse(self.gui.RATE_LIMIT_BUCKETS)
+            self.assertEqual(self.gui.login.resolve_request_user()["role"], "admin")
+        self.assertFalse(self.gui.auth.RATE_LIMIT_BUCKETS)
 
 
 class InputTests(GuiTests):
     def setUp(self):
         super().setUp()
         self.client = self.gui.app.test_client()
-        self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={"id": "test", "role": "admin"}))
-        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.enterContext(patch.object(self.gui.login, "resolve_request_user", return_value={"id": "test", "role": "admin"}))
+        self.enterContext(patch.object(self.gui.login, "touch_user_activity"))
         with self.client.session_transaction() as state:
             state["_csrf_token"] = "token"
 
@@ -191,7 +191,7 @@ class InputTests(GuiTests):
             client.get.assert_called_once_with(url, timeout=20, allow_redirects=False)
 
     def test_invalid_ratings_never_write(self):
-        with patch.object(self.gui, "get_cached_video", return_value={"genre": "Pop"}) as video:
+        with patch.object(self.gui.catalog_cache, "get_cached_video", return_value={"genre": "Pop"}) as video:
             for invalid in ("0", "6", "NaN", "1.5"):
                 self.assertEqual(self.post("/save_rating/id", rating_video="3", rating_music=invalid).status_code, 400)
             self.assertEqual(self.post("/save_play_rating/id", rating_video="3", rating_music="4",
@@ -205,9 +205,9 @@ class ErrorTests(GuiTests):
     def setUp(self):
         super().setUp()
         self.client = self.gui.app.test_client()
-        self.user = self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={
+        self.user = self.enterContext(patch.object(self.gui.login, "resolve_request_user", return_value={
             "id": "test", "role": "admin", "rating_key": "test"}))
-        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.enterContext(patch.object(self.gui.login, "touch_user_activity"))
         with self.client.session_transaction() as state:
             state["_csrf_token"] = "token"
 
@@ -390,8 +390,8 @@ class NetworkTests(GuiTests):
         client = self.gui.app.test_client()
         with client.session_transaction() as state:
             state["_csrf_token"] = "token"
-        with patch.object(self.gui, "resolve_request_user", return_value={"id": "test", "role": "admin"}), \
-                patch.object(self.gui, "touch_user_activity"), \
+        with patch.object(self.gui.login, "resolve_request_user", return_value={"id": "test", "role": "admin"}), \
+                patch.object(self.gui.login, "touch_user_activity"), \
                 patch.object(self.gui, "get_filtered_videos_list", return_value=([{"video_id": "id"}], None)), \
                 patch.object(self.gui, "ingestion_get_youtube_service") as service:
             items = service.return_value.playlistItems.return_value
@@ -408,12 +408,12 @@ class RouteTests(GuiTests):
     def setUp(self):
         super().setUp()
         self.client = self.gui.app.test_client()
-        self.identity = self.enterContext(patch.object(self.gui, "resolve_request_user", return_value=None))
-        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.identity = self.enterContext(patch.object(self.gui.login, "resolve_request_user", return_value=None))
+        self.enterContext(patch.object(self.gui.login, "touch_user_activity"))
         self.video = {"video_id": "test", "genre": "Pop", "youtube_max_resolution": 2160}
-        self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", return_value={
+        self.enterContext(patch.object(self.gui.catalog_cache, "ensure_musicvideos_cache", return_value={
             "videos": [self.video], "by_id": {"test": self.video}}))
-        self.enterContext(patch.object(self.gui, "GOOGLE_AUTH_ENABLED", False))
+        self.enterContext(patch.object(self.gui.login, "google_enabled", False))
         self.user = {"id": "listener", "role": "user", "rating_key": "test"}
         self.admin = dict(self.user, role="admin")
 
@@ -463,7 +463,7 @@ class RouteTests(GuiTests):
         self.identity.return_value = self.admin
         form = {"genre": "Pop", "rating_music": "4", "rating_video": "3"}
         with patch.object(self.gui, "update_catalog_document", return_value=3) as write, \
-                patch.object(self.gui, "apply_catalog_change"):
+                patch.object(self.gui.catalog_cache, "apply_catalog_change"):
             self.gui.save_video_rating("test", self.admin, form)
         approved = write.call_args.args[2]["ratings.test"]
         self.assertEqual(approved["genre_override"], "Pop")

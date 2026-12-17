@@ -61,42 +61,42 @@ class AuthenticationTests(GuiTests):
         self.bump.assert_not_called()
 
     def test_existing_user_and_disabled_user_do_not_write(self):
-        self.assertEqual(self.gui.resolve_google_user(self.email)["rating_key"], "custom")
+        self.assertEqual(self.gui.login.resolve_google_user(self.email)["rating_key"], "custom")
         self.data["status"] = "disabled"
-        self.assertIsNone(self.gui.resolve_google_user(self.email))
+        self.assertIsNone(self.gui.login.resolve_google_user(self.email))
         self.user.set.assert_not_called()
 
     def test_new_user_created_and_role_change_only_updates_role(self):
         self.user.get.return_value.exists = False
-        self.assertEqual(self.gui.resolve_google_user(self.email)["role"], "user")
+        self.assertEqual(self.gui.login.resolve_google_user(self.email)["role"], "user")
         self.assertIn("created_at", self.user.set.call_args.args[0])
         self.user.get.return_value.exists = True
-        with patch.object(self.gui, "ADMIN_USER", self.email):
-            self.assertEqual(self.gui.resolve_google_user(self.email)["role"], "admin")
+        with patch.object(self.gui.login, "admin_user", self.email):
+            self.assertEqual(self.gui.login.resolve_google_user(self.email)["role"], "admin")
         self.user.set.assert_called_with({"role": "admin"}, merge=True)
 
     def test_activity_throttled_without_changing_catalog(self):
         with self.gui.app.test_request_context():
-            self.gui.touch_user_activity({"id": self.email})
-            self.gui.touch_user_activity({"id": self.email})
+            self.gui.login.touch_user_activity({"id": self.email})
+            self.gui.login.touch_user_activity({"id": self.email})
         self.user.update.assert_called_once_with({"last_seen_at": self.gui.firestore.SERVER_TIMESTAMP})
 
 
 class CatalogTests(GuiTests):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.object(self.gui, "MUSICVIDEOS_CACHE", {
+        self.enterContext(patch.object(self.gui.catalog_cache, "MUSICVIDEOS_CACHE", {
             "videos": None, "by_id": {}, "base_genres": set(), "version": None,
             "loaded_at": 0, "last_version_check": 0,
         }))
-        self.read = self.enterContext(patch.object(self.gui, "read_db_version", return_value=8))
+        self.read = self.enterContext(patch.object(self.gui.catalog_cache, "read_db_version", return_value=8))
         self.stream = self.db.collection.return_value.stream
         self.doc = Mock(id="video", exists=True)
         self.doc.to_dict.return_value = {"genre": "Pop"}
         self.stream.return_value = [self.doc]
 
     def get_cache(self):
-        return self.gui.ensure_musicvideos_cache(self.db)
+        return self.gui.catalog_cache.ensure_musicvideos_cache(self.db)
 
     def test_external_change_seen_after_check_interval(self):
         cache = self.get_cache()
@@ -111,7 +111,7 @@ class CatalogTests(GuiTests):
         self.get_cache()
         with patch.object(self.gui, "update_catalog_document", return_value=9):
             self.gui.save_video_rating("video", {"rating_key": "user"}, {"rating_music": "5", "rating_video": "3"})
-        self.gui.apply_catalog_change("second", 10, new_video={"genre": "Jazz"})
+        self.gui.catalog_cache.apply_catalog_change("second", 10, new_video={"genre": "Jazz"})
         cache = self.get_cache()
         self.assertEqual(cache["version"], 10)
         self.assertEqual(cache["by_id"]["video"]["ratings"]["user"]["rating_music"], 5)
@@ -122,8 +122,8 @@ class CatalogTests(GuiTests):
     def test_version_gap_or_missing_result_requires_reload(self):
         self.get_cache()
         for version in (10, None):
-            self.gui.apply_catalog_change("second", version, new_video={"genre": "Jazz"})
-            self.assertIsNone(self.gui.MUSICVIDEOS_CACHE["version"])
+            self.gui.catalog_cache.apply_catalog_change("second", version, new_video={"genre": "Jazz"})
+            self.assertIsNone(self.gui.catalog_cache.MUSICVIDEOS_CACHE["version"])
             self.read.return_value += 2
             self.assertEqual(self.get_cache()["version"], self.read.return_value)
         self.assertEqual(self.stream.call_count, 3)
@@ -142,8 +142,8 @@ class CatalogTests(GuiTests):
 
     def test_unavailable_cold_cache_returns_503(self):
         self.read.side_effect = RuntimeError("offline")
-        with patch.object(self.gui, "resolve_request_user", return_value={"rating_key": "user"}), \
-             patch.object(self.gui, "touch_user_activity"):
+        with patch.object(self.gui.login, "resolve_request_user", return_value={"rating_key": "user"}), \
+             patch.object(self.gui.login, "touch_user_activity"):
             for path in ("/rate", "/play", "/admin"):
                 self.assertEqual(self.gui.app.test_client().get(path).status_code, 503)
 
@@ -195,8 +195,8 @@ class DeletionTests(GuiTests):
         self.stream = self.videos.select.return_value.stream
         self.stream.return_value = [self.target, self.other]
         self.requests.where.return_value.select.return_value.stream.return_value = []
-        self.invalidate = self.enterContext(patch.object(self.gui, "invalidate_catalog_cache"))
-        self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", side_effect=AssertionError))
+        self.invalidate = self.enterContext(patch.object(self.gui.catalog_cache, "invalidate_catalog_cache"))
+        self.enterContext(patch.object(self.gui.catalog_cache, "ensure_musicvideos_cache", side_effect=AssertionError))
         self.enterContext(patch.object(self.gui.app.logger, "exception"))
 
     def test_only_target_field_removed_and_account_deleted_last(self):
@@ -357,8 +357,8 @@ class PlaySaveTests(GuiTests):
     def setUp(self):
         super().setUp()
         self.client = self.gui.app.test_client()
-        self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={"id": "test"}))
-        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.enterContext(patch.object(self.gui.login, "resolve_request_user", return_value={"id": "test"}))
+        self.enterContext(patch.object(self.gui.login, "touch_user_activity"))
         self.save = self.enterContext(patch.object(self.gui, "save_video_rating"))
         self.filter = self.enterContext(patch.object(self.gui, "get_filtered_videos_list"))
         with self.client.session_transaction() as session:

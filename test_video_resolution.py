@@ -153,11 +153,11 @@ class PlayTests(GuiTests):
             {"video_id": "8k", "youtube_max_resolution": 4320, "genre": "Pop"},
         ]
         cache = video_cache(self.videos)
-        self.enterContext(patch.object(self.gui, "ensure_musicvideos_cache", return_value=cache))
-        self.enterContext(patch.object(self.gui, "resolve_request_user", return_value={
+        self.enterContext(patch.object(self.gui.catalog_cache, "ensure_musicvideos_cache", return_value=cache))
+        self.enterContext(patch.object(self.gui.login, "resolve_request_user", return_value={
             "id": "test", "rating_key": "test", "role": "admin",
         }))
-        self.enterContext(patch.object(self.gui, "touch_user_activity"))
+        self.enterContext(patch.object(self.gui.login, "touch_user_activity"))
         self.enterContext(patch.object(self.gui, "update_catalog_document", return_value=1))
         with self.client.session_transaction() as session:
             session["_csrf_token"] = "token"
